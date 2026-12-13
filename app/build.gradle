@@ -48,7 +48,7 @@ android {
     buildTypes {
         release {
             minifyEnabled false
-            signingConfig (ksFile != null && new File(ksFile).exists()) ? signingConfigs.cnli : signingConfigs.debug
+            signingConfig = (ksFile != null && new File(ksFile).exists()) ? signingConfigs.cnli : signingConfigs.debug
         }
     }
 
