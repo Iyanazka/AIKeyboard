@@ -113,7 +113,11 @@ public class AiKeyboardService extends InputMethodService {
     private FrameLayout body;
     private LinearLayout keysContainer;
     private LinearLayout aiPanel;
-    private LinearLayout choiceRow, modeRow;
+    private LinearLayout choiceRow, modeRow, modelRow;
+    private View modelScroll;
+    private String lastSource = "typed";       // typed / selection / clip / voice
+    private final StringBuilder recent = new StringBuilder(); // karakter terakhir yang diketik (tanpa IPC)
+    private int pendingSel = 0;
     private TextView aiStatus, aiAnswer;
     private ScrollView answerScroll;
     private TextView stopBtn;
@@ -197,6 +201,8 @@ public class AiKeyboardService extends InputMethodService {
         emojiMode = false;
         layout = (cls == EditorInfo.TYPE_CLASS_NUMBER || cls == EditorInfo.TYPE_CLASS_PHONE) ? SYMBOLS1 : LETTERS;
         shiftState = SHIFT_OFF;
+        recent.setLength(0);
+        pendingSel = 0;
         if (keysContainer != null) {
             showKeys();
             renderKeys();
@@ -310,6 +316,7 @@ public class AiKeyboardService extends InputMethodService {
                 prefs.edit().putString("choice", id).apply();
                 refreshChips();
                 if ("device".equals(id)) preloadLocal();
+                else if (!"auto".equals(id)) checkAvailability(false);
             }));
         }
         modeRow = chipRow(p);
@@ -320,6 +327,8 @@ public class AiKeyboardService extends InputMethodService {
                 refreshChips();
             }));
         }
+        modelRow = chipRow(p);
+        modelScroll = (View) modelRow.getParent();
         refreshChips();
 
         aiStatus = new TextView(this);
@@ -379,9 +388,42 @@ public class AiKeyboardService extends InputMethodService {
     private void refreshChips() {
         if (choiceRow == null) return;
         String choice = AiRouter.choice(prefs);
-        for (int i = 0; i < choiceRow.getChildCount(); i++) styleChip((TextView) choiceRow.getChildAt(i), CHOICE_IDS[i].equals(choice));
+        for (int i = 0; i < choiceRow.getChildCount(); i++) {
+            String id = CHOICE_IDS[i];
+            TextView t = (TextView) choiceRow.getChildAt(i);
+            String mark = "";
+            if (!"auto".equals(id)) {
+                String a = AiRouter.availText(this, prefs, id);
+                if (a.equals("tersedia") || a.equals("siap")) mark = " ✓";
+                else if (!a.equals("belum dicek")) mark = " ✕";
+            }
+            t.setText(AiRouter.displayName(id) + mark);
+            styleChip(t, id.equals(choice));
+        }
         String mode = prefs.getString("mode", "tugas");
         for (int i = 0; i < modeRow.getChildCount(); i++) styleChip((TextView) modeRow.getChildAt(i), MODE_IDS[i].equals(mode));
+
+        // daftar model untuk AI yang dipilih
+        modelRow.removeAllViews();
+        boolean cloud = false;
+        for (String c : AiRouter.CLOUD_IDS) if (c.equals(choice)) cloud = true;
+        java.util.List<String> models = cloud ? AiRouter.cachedModels(prefs, choice) : new ArrayList<>();
+        if (models.isEmpty()) {
+            modelScroll.setVisibility(View.GONE);
+            return;
+        }
+        modelScroll.setVisibility(View.VISIBLE);
+        final AiRouter r = new AiRouter(this);
+        String cur = r.currentModel(choice);
+        for (final String m : models) {
+            TextView t = chip(m, v -> {
+                r.setModel(choice, m);
+                refreshChips();
+            });
+            t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            styleChip(t, m.equals(cur));
+            modelRow.addView(t);
+        }
     }
 
     private void styleChip(TextView t, boolean on) {
@@ -398,6 +440,26 @@ public class AiKeyboardService extends InputMethodService {
         showPanel(aiPanel);
         refreshChips();
         if ("device".equals(AiRouter.choice(prefs))) preloadLocal();
+        checkAvailability(false);
+    }
+
+    private boolean checking = false;
+
+    /** Cek AI mana yang tersedia + daftar modelnya (hasil disimpan 10 menit). */
+    private void checkAvailability(boolean force) {
+        if (checking) return;
+        checking = true;
+        final AiRouter r = new AiRouter(this);
+        new Thread(() -> {
+            try {
+                r.checkAll(force);
+            } finally {
+                main.post(() -> {
+                    checking = false;
+                    refreshChips();
+                });
+            }
+        }).start();
     }
 
     private void showPanel(View panel) {
@@ -556,6 +618,7 @@ public class AiKeyboardService extends InputMethodService {
             ai.setBackground(keyBg(0x00000000));
             ai.setOnClickListener(v -> {
                 haptic(v);
+                lastSource = "clip";
                 ask(item);
             });
             row.addView(ai, new LinearLayout.LayoutParams(dp(44), dp(44)));
@@ -660,6 +723,7 @@ public class AiKeyboardService extends InputMethodService {
                 return;
             }
             if (voiceAsk) {
+                lastSource = "voice";
                 ask(t);
             } else {
                 InputConnection ic = getCurrentInputConnection();
@@ -723,16 +787,20 @@ public class AiKeyboardService extends InputMethodService {
     // ================================================================ AI
 
     private void askFromTyped() {
+        InputConnection ic = getCurrentInputConnection();
+        CharSequence sel = ic == null ? null : ic.getSelectedText(0);
         String text = getTypedText();
         if (TextUtils.isEmpty(text.trim())) {
             String clip = getClipboardText();
             if (!TextUtils.isEmpty(clip.trim())) {
+                lastSource = "clip";
                 ask(clip);
                 return;
             }
             showPanelMessage("Ketik pertanyaan dulu lalu tekan ✦ (atau tahan spasi). Bisa juga tahan ikon mic untuk bertanya pakai suara.");
             return;
         }
+        lastSource = (sel != null && sel.length() > 0) ? "selection" : "typed";
         ask(text);
     }
 
@@ -799,6 +867,9 @@ public class AiKeyboardService extends InputMethodService {
                         String s = "✓ " + AiRouter.displayName(provider);
                         if (!TextUtils.isEmpty(notes)) s += " · " + notes;
                         aiStatus.setText(s);
+                        if (prefs.getBoolean("auto_paste", true) && !"dihentikan".equals(notes) && !text.isEmpty()) {
+                            autoPaste(text, provider);
+                        }
                     } else {
                         lastAnswer = "";
                         aiStatus.setText("⚠ Gagal");
@@ -806,6 +877,37 @@ public class AiKeyboardService extends InputMethodService {
                 });
             }
         }));
+    }
+
+    /** Tempel jawaban langsung ke kolom ketik. */
+    private void autoPaste(String answer, String provider) {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) return;
+        boolean replace = prefs.getBoolean("replace_question", false);
+        ic.beginBatchEdit();
+        if (replace && "selection".equals(lastSource)) {
+            ic.commitText(answer, 1);                       // menggantikan teks yang diblok
+        } else if (replace && "typed".equals(lastSource)) {
+            ic.performContextMenuAction(android.R.id.selectAll);
+            ic.commitText(answer, 1);
+        } else {
+            CharSequence before = ic.getTextBeforeCursor(1, 0);
+            boolean hasText = before != null && before.length() > 0;
+            String sep = !hasText ? "" : ("typed".equals(lastSource) || "selection".equals(lastSource)) ? "\n" : " ";
+            if (hasText && Character.isWhitespace(before.charAt(0))) sep = "";
+            ic.commitText(sep + answer, 1);
+        }
+        ic.endBatchEdit();
+        showKeys();
+        flashToolbar("✓ Jawaban " + AiRouter.displayName(provider) + " ditempel");
+    }
+
+    private void flashToolbar(String msg) {
+        if (voiceText == null || listening) return;
+        voiceText.setText(msg);
+        main.postDelayed(() -> {
+            if (!listening && voiceText != null && msg.contentEquals(voiceText.getText())) voiceText.setText("");
+        }, 3000);
     }
 
     private void setBusy(boolean b) {
@@ -917,8 +1019,7 @@ public class AiKeyboardService extends InputMethodService {
                     t.setBackground(keyBg(0x00000000));
                     t.setOnClickListener(v -> {
                         haptic(v);
-                        InputConnection ic = getCurrentInputConnection();
-                        if (ic != null) ic.commitText(e, 1);
+                        commit(e);
                     });
                 }
                 row.addView(t, new LinearLayout.LayoutParams(0, dp(48), 1f));
@@ -1021,19 +1122,36 @@ public class AiKeyboardService extends InputMethodService {
         return new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
     }
 
-    /** Tekan biasa = ketik, tahan = karakter kecil di pojok / shortcut. */
+    /** Karakter biasa diketik saat jari MENYENTUH (lebih cepat, tidak ada huruf hilang). Tahan = karakter di pojok. */
     private void attachTouch(final View key, final String k, final String hint) {
+        final boolean isChar = isCharKey(k);
         final boolean[] longDone = {false};
+        final String[] typed = {null};
         final Runnable longPress = () -> {
             longDone[0] = true;
             haptic(key);
-            onLongPress(k, hint);
+            if (isChar && typed[0] != null && !TextUtils.isEmpty(hint)) {
+                // ganti huruf yang sudah diketik dengan karakter di pojok
+                InputConnection ic = getCurrentInputConnection();
+                if (ic != null) {
+                    ic.beginBatchEdit();
+                    ic.deleteSurroundingText(typed[0].length(), 0);
+                    ic.commitText(hint, 1);
+                    ic.endBatchEdit();
+                    pendingSel += 2;
+                    trimRecent(typed[0].length());
+                    recent.append(hint);
+                }
+                return;
+            }
+            if (!isChar) onLongPress(k, hint);
         };
         key.setOnTouchListener((v, e) -> {
             switch (e.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
                     v.setPressed(true);
                     longDone[0] = false;
+                    typed[0] = null;
                     haptic(v);
                     if (k.equals("DEL")) {
                         deleteOne();
@@ -1041,20 +1159,21 @@ public class AiKeyboardService extends InputMethodService {
                             @Override
                             public void run() {
                                 deleteOne();
-                                main.postDelayed(this, 55);
+                                main.postDelayed(this, 50);
                             }
                         };
-                        main.postDelayed(repeatDelete, 400);
-                    } else {
-                        main.postDelayed(longPress, 380);
+                        main.postDelayed(repeatDelete, 380);
+                        return true;
                     }
+                    if (isChar) typed[0] = typeChar(k);
+                    if (!isChar || !TextUtils.isEmpty(hint)) main.postDelayed(longPress, 360);
                     return true;
                 case MotionEvent.ACTION_UP:
                     v.setPressed(false);
                     main.removeCallbacks(longPress);
                     if (k.equals("DEL")) {
                         if (repeatDelete != null) main.removeCallbacks(repeatDelete);
-                    } else if (!longDone[0]) {
+                    } else if (!isChar && !longDone[0]) {
                         onKey(k);
                     }
                     return true;
@@ -1068,6 +1187,27 @@ public class AiKeyboardService extends InputMethodService {
         });
     }
 
+    private boolean isCharKey(String k) {
+        switch (k) {
+            case "SHIFT": case "DEL": case "ENTER": case "SYM": case "SYM2": case "ABC": case "EMOJI": case "SPACE":
+                return false;
+            default:
+                return true;
+        }
+    }
+
+    /** Ketik satu karakter. Mengembalikan teks yang benar-benar diketik. */
+    private String typeChar(String k) {
+        String out = k;
+        if (layout == LETTERS && shiftState != SHIFT_OFF) out = k.toUpperCase();
+        commit(out);
+        if (shiftState == SHIFT_ONCE && layout == LETTERS) {
+            shiftState = SHIFT_OFF;
+            updateShift();
+        }
+        return out;
+    }
+
     private void onLongPress(String k, String hint) {
         if (k.equals("SPACE")) {
             askFromTyped();               // shortcut AI tersembunyi
@@ -1079,18 +1219,11 @@ public class AiKeyboardService extends InputMethodService {
             return;
         }
         if (k.equals("ENTER")) {
-            InputConnection ic = getCurrentInputConnection();
-            if (ic != null) ic.commitText("\n", 1);
+            commit("\n");
             return;
         }
         if (k.equals("EMOJI") || k.equals("SYM") || k.equals("ABC")) {
             showPicker();
-            return;
-        }
-        if (!TextUtils.isEmpty(hint)) {
-            commit(hint);
-        } else {
-            onKey(k);
         }
     }
 
@@ -1103,42 +1236,71 @@ public class AiKeyboardService extends InputMethodService {
                 return;
             case "SYM": emojiMode = false; layout = SYMBOLS1; renderKeys(); return;
             case "SYM2": emojiMode = false; layout = SYMBOLS2; renderKeys(); return;
-            case "ABC": emojiMode = false; layout = LETTERS; renderKeys(); autoCaps(); return;
+            case "ABC": emojiMode = false; layout = LETTERS; renderKeys(); autoCapsLocal(); return;
             case "EMOJI": emojiMode = true; renderKeys(); return;
             case "SPACE": {
                 if (ic == null) return;
-                // spasi dua kali = titik
-                CharSequence b = ic.getTextBeforeCursor(2, 0);
-                if (b != null && b.length() == 2 && b.charAt(1) == ' ' && Character.isLetterOrDigit(b.charAt(0))
-                        && layout == LETTERS) {
+                // spasi dua kali = titik (dicek dari catatan lokal, tanpa bertanya ke aplikasi)
+                int n = recent.length();
+                if (layout == LETTERS && n >= 2 && recent.charAt(n - 1) == ' '
+                        && Character.isLetterOrDigit(recent.charAt(n - 2))) {
+                    ic.beginBatchEdit();
                     ic.deleteSurroundingText(1, 0);
                     ic.commitText(". ", 1);
+                    ic.endBatchEdit();
+                    pendingSel += 2;
+                    trimRecent(1);
+                    recent.append(". ");
                 } else {
-                    ic.commitText(" ", 1);
+                    commit(" ");
                 }
-                autoCaps();
+                autoCapsLocal();
                 return;
             }
             case "ENTER":
                 handleEnter(ic);
-                autoCaps();
+                recent.append('\n');
+                autoCapsLocal();
                 return;
         }
-        String out = k;
-        if (layout == LETTERS && shiftState != SHIFT_OFF) out = k.toUpperCase();
-        commit(out);
-        if (shiftState == SHIFT_ONCE && layout == LETTERS) {
-            shiftState = SHIFT_OFF;
-            updateShift();
-        }
-        if (k.equals(".") || k.equals("?") || k.equals("!")) autoCaps();
+        typeChar(k);
     }
 
     private void commit(String s) {
         InputConnection ic = getCurrentInputConnection();
-        if (ic != null) ic.commitText(s, 1);
+        if (ic == null) return;
+        ic.commitText(s, 1);
+        pendingSel++;
+        recent.append(s);
+        if (recent.length() > 40) recent.delete(0, recent.length() - 20);
     }
 
+    private void trimRecent(int n) {
+        recent.setLength(Math.max(0, recent.length() - n));
+    }
+
+    /** Huruf besar otomatis di awal kalimat, memakai catatan lokal (cepat). */
+    private void autoCapsLocal() {
+        if (layout != LETTERS || shiftState == SHIFT_LOCK) return;
+        EditorInfo ei = getCurrentInputEditorInfo();
+        if (ei == null || (ei.inputType & EditorInfo.TYPE_TEXT_FLAG_CAP_SENTENCES) == 0) return;
+        int n = recent.length();
+        boolean cap;
+        if (n == 0) {
+            cap = false;
+        } else {
+            char last = recent.charAt(n - 1);
+            char prev = n >= 2 ? recent.charAt(n - 2) : ' ';
+            cap = last == '\n' || (last == ' ' && (prev == '.' || prev == '?' || prev == '!'));
+        }
+        int want = cap ? SHIFT_ONCE : SHIFT_OFF;
+        if (want != shiftState) {
+            shiftState = want;
+            updateShift();
+        }
+    }
+
+    /** Huruf besar otomatis dengan bertanya ke aplikasi (dipakai hanya saat mulai mengetik). */
     private void autoCaps() {
         if (layout != LETTERS || shiftState == SHIFT_LOCK) return;
         InputConnection ic = getCurrentInputConnection();
@@ -1147,6 +1309,19 @@ public class AiKeyboardService extends InputMethodService {
         int caps = ic.getCursorCapsMode(ei.inputType);
         shiftState = caps != 0 ? SHIFT_ONCE : SHIFT_OFF;
         updateShift();
+    }
+
+    @Override
+    public void onUpdateSelection(int oldSelStart, int oldSelEnd, int newSelStart, int newSelEnd,
+                                  int candidatesStart, int candidatesEnd) {
+        super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd);
+        if (pendingSel > 0) {
+            pendingSel--;
+            return;
+        }
+        // kursor dipindah oleh pengguna / aplikasi: catatan lokal tidak berlaku lagi
+        recent.setLength(0);
+        if (newSelStart == 0 && newSelEnd == 0) autoCaps();
     }
 
     private void handleEnter(InputConnection ic) {
@@ -1160,26 +1335,15 @@ public class AiKeyboardService extends InputMethodService {
             ic.performEditorAction(action);
         } else {
             ic.commitText("\n", 1);
+            pendingSel++;
         }
     }
 
+    /** Hapus memakai tombol DEL asli: cepat, aman untuk emoji dan teks yang diblok. */
     private void deleteOne() {
-        InputConnection ic = getCurrentInputConnection();
-        if (ic == null) return;
-        CharSequence sel = ic.getSelectedText(0);
-        if (sel != null && sel.length() > 0) {
-            ic.commitText("", 1);
-            return;
-        }
-        CharSequence before = ic.getTextBeforeCursor(2, 0);
-        if (before == null || before.length() == 0) {
-            ic.sendKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL));
-            ic.sendKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL));
-            return;
-        }
-        int n = 1;
-        if (before.length() == 2 && Character.isSurrogatePair(before.charAt(0), before.charAt(1))) n = 2;
-        ic.deleteSurroundingText(n, 0);
+        sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL);
+        pendingSel++;
+        trimRecent(1);
     }
 
     private void updateShift() {

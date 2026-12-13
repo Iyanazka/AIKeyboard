@@ -17,6 +17,7 @@ import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -144,6 +145,10 @@ public class AiRouter {
                 if (!auto) notes.append(displayName(id)).append(" belum diatur. ");
                 continue;
             }
+            if (auto && !isAvailable(prefs, id)) {
+                notes.append(displayName(id)).append(" tidak tersedia; ");
+                continue;
+            }
             long until = prefs.getLong("cool_" + id, 0);
             if (auto && until > now) {
                 notes.append(displayName(id)).append(" istirahat ").append(formatWait((until - now) / 1000)).append("; ");
@@ -214,6 +219,181 @@ public class AiRouter {
         SharedPreferences.Editor ed = prefs.edit();
         for (String id : ALL_IDS) ed.remove("cool_" + id);
         ed.apply();
+    }
+
+    // ---------------------------------------------------------------- cek ketersediaan & daftar model
+
+    public static final long CHECK_TTL = 10 * 60_000L;
+
+    /** Tersedia = belum pernah dicek, atau hasil cek terakhir OK. */
+    public static boolean isAvailable(SharedPreferences p, String id) {
+        if ("device".equals(id)) return true;
+        return !p.getString("avail_" + id, "").startsWith("bad");
+    }
+
+    /** Teks status singkat untuk ditampilkan. */
+    public static String availText(Context ctx, SharedPreferences p, String id) {
+        if (!isConfigured(ctx, p, id)) return "belum diatur";
+        if ("device".equals(id)) return "siap";
+        String a = p.getString("avail_" + id, "");
+        if (a.isEmpty()) return "belum dicek";
+        if (a.startsWith("bad:")) return a.substring(4);
+        return "tersedia";
+    }
+
+    public static List<String> cachedModels(SharedPreferences p, String id) {
+        List<String> out = new ArrayList<>();
+        try {
+            JSONArray a = new JSONArray(p.getString("models_" + id, "[]"));
+            for (int i = 0; i < a.length(); i++) out.add(a.getString(i));
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    public String currentModel(String id) {
+        return model(id);
+    }
+
+    public void setModel(String id, String m) {
+        prefs.edit().putString("model_" + id, m).apply();
+    }
+
+    /** Cek semua AI online yang sudah diisi key-nya (di thread latar belakang). */
+    public void checkAll(boolean force) {
+        long now = System.currentTimeMillis();
+        for (String id : CLOUD_IDS) {
+            if (!isConfigured(ctx, prefs, id)) continue;
+            if (!force && now - prefs.getLong("avail_time_" + id, 0) < CHECK_TTL) continue;
+            checkProvider(id);
+        }
+    }
+
+    /** Cek satu AI: apakah API key berlaku, dan model apa saja yang tersedia. */
+    public String checkProvider(String id) {
+        SharedPreferences.Editor ed = prefs.edit();
+        ed.putLong("avail_time_" + id, System.currentTimeMillis());
+        try {
+            List<String> models = fetchModels(id);
+            JSONArray a = new JSONArray();
+            for (String m : models) a.put(m);
+            ed.putString("models_" + id, a.toString());
+            ed.putString("avail_" + id, "ok");
+            String cur = model(id);
+            if (!models.isEmpty() && !models.contains(cur)) {
+                ed.putString("model_" + id, pickDefault(id, models));
+            }
+            ed.apply();
+            return "✅ " + displayName(id) + ": tersedia, " + models.size() + " model";
+        } catch (AiException e) {
+            String why = shortReason(e);
+            // limit habis berarti key-nya tetap berlaku
+            ed.putString("avail_" + id, e.code == 429 ? "ok" : "bad:" + why);
+            ed.apply();
+            return "❌ " + displayName(id) + ": " + why;
+        } catch (Exception e) {
+            ed.putString("avail_" + id, "bad:error");
+            ed.apply();
+            return "❌ " + displayName(id) + ": " + e.getMessage();
+        }
+    }
+
+    private static String pickDefault(String id, List<String> models) {
+        String[] pref;
+        switch (id) {
+            case "groq": pref = new String[]{"llama-3.3-70b-versatile", "openai/gpt-oss-120b", "llama-3.1-8b-instant"}; break;
+            case "gemini": pref = new String[]{"gemini-flash-lite-latest", "gemini-flash-latest", "gemini-2.5-flash-lite", "gemini-2.5-flash"}; break;
+            case "openai": pref = new String[]{"gpt-4.1-mini", "gpt-5-mini", "gpt-4o-mini", "gpt-5-nano"}; break;
+            case "claude": pref = new String[]{"claude-haiku-5-5", "claude-haiku-4-5", "claude-3-5-haiku-latest"}; break;
+            default: pref = new String[0];
+        }
+        for (String p : pref) if (models.contains(p)) return p;
+        for (String m : models) if (m.contains("mini") || m.contains("flash") || m.contains("haiku") || m.contains("instant")) return m;
+        return models.get(0);
+    }
+
+    public List<String> fetchModels(String id) throws Exception {
+        List<String> out = new ArrayList<>();
+        switch (id) {
+            case "groq": {
+                JSONObject j = get("https://api.groq.com/openai/v1/models", new String[][]{{"Authorization", "Bearer " + key("groq")}});
+                JSONArray d = j.optJSONArray("data");
+                for (int i = 0; d != null && i < d.length(); i++) {
+                    JSONObject m = d.getJSONObject(i);
+                    String mid = m.optString("id");
+                    String low = mid.toLowerCase(Locale.ROOT);
+                    if (!m.optBoolean("active", true)) continue;
+                    if (low.contains("whisper") || low.contains("guard") || low.contains("tts") || low.contains("playai")
+                            || low.contains("orpheus") || low.contains("embed") || low.contains("compound")
+                            || low.contains("distil") || low.contains("prompt")) continue;
+                    out.add(mid);
+                }
+                break;
+            }
+            case "openai": {
+                JSONObject j = get("https://api.openai.com/v1/models", new String[][]{{"Authorization", "Bearer " + key("openai")}});
+                JSONArray d = j.optJSONArray("data");
+                for (int i = 0; d != null && i < d.length(); i++) {
+                    String mid = d.getJSONObject(i).optString("id");
+                    String low = mid.toLowerCase(Locale.ROOT);
+                    boolean chat = low.startsWith("gpt-") || low.startsWith("o3") || low.startsWith("o4") || low.startsWith("chatgpt");
+                    if (!chat) continue;
+                    if (low.contains("audio") || low.contains("realtime") || low.contains("tts") || low.contains("transcribe")
+                            || low.contains("image") || low.contains("search") || low.contains("instruct")
+                            || low.contains("codex") || low.matches(".*-\\d{4}-\\d{2}-\\d{2}$")) continue;
+                    out.add(mid);
+                }
+                break;
+            }
+            case "gemini": {
+                JSONObject j = get("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200",
+                        new String[][]{{"x-goog-api-key", key("gemini")}});
+                JSONArray d = j.optJSONArray("models");
+                for (int i = 0; d != null && i < d.length(); i++) {
+                    JSONObject m = d.getJSONObject(i);
+                    String name = m.optString("name").replace("models/", "");
+                    String low = name.toLowerCase(Locale.ROOT);
+                    JSONArray meth = m.optJSONArray("supportedGenerationMethods");
+                    boolean gen = meth != null && meth.toString().contains("generateContent");
+                    if (!gen || !low.startsWith("gemini")) continue;
+                    if (low.contains("tts") || low.contains("image") || low.contains("embedding") || low.contains("live")
+                            || low.contains("audio") || low.contains("robotics") || low.contains("computer-use")) continue;
+                    out.add(name);
+                }
+                break;
+            }
+            case "claude": {
+                JSONObject j = get("https://api.anthropic.com/v1/models?limit=100", new String[][]{
+                        {"x-api-key", key("claude")}, {"anthropic-version", "2023-06-01"}});
+                JSONArray d = j.optJSONArray("data");
+                for (int i = 0; d != null && i < d.length(); i++) out.add(d.getJSONObject(i).optString("id"));
+                break;
+            }
+            default:
+                throw new AiException(0, "tidak ada daftar model", 0);
+        }
+        Collections.sort(out);
+        return out;
+    }
+
+    private JSONObject get(String url, String[][] headers) throws Exception {
+        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+        c.setConnectTimeout(8_000);
+        c.setReadTimeout(12_000);
+        for (String[] h : headers) c.setRequestProperty(h[0], h[1]);
+        try {
+            int code = c.getResponseCode();
+            InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
+            String text = in == null ? "" : readAll(in);
+            if (code >= 400) throw new AiException(code, "HTTP " + code + ": " + errorMessage(text), 0);
+            return new JSONObject(text);
+        } catch (SocketTimeoutException e) {
+            throw new AiException(-1, "waktu habis", 0);
+        } catch (java.io.IOException e) {
+            throw new AiException(-1, "jaringan: " + e.getMessage(), 0);
+        } finally {
+            c.disconnect();
+        }
     }
 
     // ---------------------------------------------------------------- aturan limit

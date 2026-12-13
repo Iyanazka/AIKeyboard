@@ -44,6 +44,9 @@ public class SettingsActivity extends Activity {
     private SharedPreferences prefs;
     private final Map<String, EditText> keys = new HashMap<>();
     private final Map<String, EditText> models = new HashMap<>();
+    private final Map<String, TextView> provStatus = new HashMap<>();
+    private final Map<String, LinearLayout> provModels = new HashMap<>();
+    private Button autoPasteBtn, replaceBtn;
     private final Map<String, TextView> modelStatus = new HashMap<>();
     private final Map<String, ProgressBar> modelProgress = new HashMap<>();
     private final Map<String, LinearLayout> modelButtons = new HashMap<>();
@@ -136,6 +139,39 @@ public class SettingsActivity extends Activity {
         order = input("Urutan otomatis", prefs.getString("order", AiRouter.DEFAULT_ORDER), false);
         ch.addView(text("Urutan otomatis (nama: groq, gemini, openai, claude, device):", 12, C_SUB));
         ch.addView(order);
+        autoPasteBtn = button("", v -> {
+            prefs.edit().putBoolean("auto_paste", !prefs.getBoolean("auto_paste", true)).apply();
+            refreshToggles();
+        });
+        ch.addView(autoPasteBtn);
+        replaceBtn = button("", v -> {
+            prefs.edit().putBoolean("replace_question", !prefs.getBoolean("replace_question", false)).apply();
+            refreshToggles();
+        });
+        ch.addView(replaceBtn);
+        ch.addView(button("🔎 Cek semua AI online & modelnya", v -> {
+            save();
+            testOut.setText("⏳ Mengecek AI yang tersedia…");
+            worker.execute(() -> {
+                AiRouter r = new AiRouter(this);
+                StringBuilder sb = new StringBuilder();
+                for (String id : AiRouter.CLOUD_IDS) {
+                    if (prefs.getString("key_" + id, "").trim().isEmpty()) {
+                        sb.append("— ").append(AiRouter.displayName(id)).append(": belum diisi\n");
+                    } else {
+                        sb.append(r.checkProvider(id)).append('\n');
+                    }
+                }
+                sb.append(LocalAi.isReady(this) ? "✅ AI di HP: siap" : "— AI di HP: belum ada model");
+                main.post(() -> {
+                    testOut.setText(sb.toString());
+                    for (String id : AiRouter.CLOUD_IDS) {
+                        models.get(id).setText(prefs.getString("model_" + id, ""));
+                        showProvider(id, false);
+                    }
+                });
+            });
+        }));
 
         // ---- 3. API key
         LinearLayout prov = card(col, "3. AI online (API key)");
@@ -176,6 +212,7 @@ public class SettingsActivity extends Activity {
         setContentView(sv);
         refreshChoice();
         refreshLang();
+        refreshToggles();
         if (getIntent() != null && getIntent().getBooleanExtra("ask_mic", false)) requestMic();
     }
 
@@ -197,6 +234,13 @@ public class SettingsActivity extends Activity {
     private void refreshMic() {
         boolean ok = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
         micStatus.setText(ok ? "✅ Mikrofon diizinkan" : "⬜ Mikrofon belum diizinkan");
+    }
+
+    private void refreshToggles() {
+        boolean ap = prefs.getBoolean("auto_paste", true);
+        boolean rq = prefs.getBoolean("replace_question", false);
+        autoPasteBtn.setText((ap ? "☑ " : "☐ ") + "Tempel jawaban otomatis ke kolom ketik");
+        replaceBtn.setText((rq ? "☑ " : "☐ ") + "Jawaban menggantikan pertanyaan yang diketik");
     }
 
     private void refreshLang() {
@@ -243,6 +287,59 @@ public class SettingsActivity extends Activity {
         EditText m = input("Model (bawaan: " + AiRouter.defaultModel(id) + ")", prefs.getString("model_" + id, ""), false);
         parent.addView(m);
         models.put(id, m);
+        TextView st = text("", 12, C_BLUE);
+        parent.addView(st);
+        provStatus.put(id, st);
+        parent.addView(button("Cek & pilih model " + AiRouter.displayName(id), v -> checkOne(id)));
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        parent.addView(list);
+        provModels.put(id, list);
+        showProvider(id, false);
+    }
+
+    private void checkOne(String id) {
+        save();
+        TextView st = provStatus.get(id);
+        if (prefs.getString("key_" + id, "").trim().isEmpty()) {
+            st.setText("Isi API key dulu.");
+            return;
+        }
+        st.setText("⏳ Mengecek " + AiRouter.displayName(id) + "…");
+        worker.execute(() -> {
+            String r = new AiRouter(this).checkProvider(id);
+            main.post(() -> {
+                st.setText(r);
+                models.get(id).setText(prefs.getString("model_" + id, ""));
+                showProvider(id, true);
+            });
+        });
+    }
+
+    /** Tampilkan status dan (kalau diminta) daftar model yang tersedia untuk dipilih. */
+    private void showProvider(String id, boolean showList) {
+        TextView st = provStatus.get(id);
+        if (st.getText().length() == 0 || !showList) {
+            st.setText("Status: " + AiRouter.availText(this, prefs, id)
+                    + "  ·  model dipakai: " + new AiRouter(this).currentModel(id));
+        }
+        LinearLayout list = provModels.get(id);
+        list.removeAllViews();
+        if (!showList) return;
+        java.util.List<String> ms = AiRouter.cachedModels(prefs, id);
+        if (ms.isEmpty()) return;
+        list.addView(text("Model tersedia (ketuk untuk memakai):", 12, C_SUB));
+        String cur = new AiRouter(this).currentModel(id);
+        for (String mm : ms) {
+            Button b = button((mm.equals(cur) ? "● " : "○ ") + mm, v -> {
+                prefs.edit().putString("model_" + id, mm).apply();
+                models.get(id).setText(mm);
+                showProvider(id, true);
+                provStatus.get(id).setText("Model dipakai: " + mm);
+            });
+            b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            list.addView(b);
+        }
     }
 
     // ---------------------------------------------------------------- model lokal
