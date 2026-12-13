@@ -76,7 +76,11 @@ public class SettingsActivity extends Activity {
         col.setPadding(dp(16), dp(28), dp(16), dp(40));
         sv.addView(col);
 
-        TextView title = text("AI Keyboard", 26, C_TEXT);
+        android.widget.ImageView logo = new android.widget.ImageView(this);
+        logo.setImageResource(R.drawable.cnli_logo);
+        logo.setAdjustViewBounds(true);
+        col.addView(logo, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(150)));
+        TextView title = text("CNLI Keyboard", 26, C_TEXT);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         col.addView(title);
         col.addView(text("Asisten belajar di keyboard: tugas sekolah, PR, matematika, dan tulisan.", 14, C_SUB));
@@ -87,17 +91,19 @@ public class SettingsActivity extends Activity {
         setup.addView(status);
         setup.addView(button("Buka pengaturan keyboard", v ->
                 startActivity(new Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))));
-        setup.addView(button("Pilih AI Keyboard sebagai keyboard utama", v -> {
+        setup.addView(button("Pilih CNLI Keyboard sebagai keyboard utama", v -> {
             InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
             if (imm != null) imm.showInputMethodPicker();
         }));
 
         // ---- cara pakai
         LinearLayout how = card(col, "Cara memakai AI");
-        how.addView(text("• Ketik soal, lalu tekan ✦ di kanan atas keyboard (atau TAHAN tombol spasi).\n"
+        how.addView(text("• Ketik soal, lalu TAHAN tombol spasi: AI langsung menjawab dan jawabannya ditempel.\n"
+                + "• Kolom masih kosong? TAHAN spasi untuk membuka panel AI (pilih AI, mode, model).\n"
+                + "• TAHAN tombol mode (ikon kotak di kanan atas) juga membuka panel AI.\n"
                 + "• Ketuk ikon mic = suara jadi teks. TAHAN ikon mic = bertanya ke AI pakai suara, langsung dijawab.\n"
                 + "• Ikon papan klip = riwayat teks yang disalin. Ketuk untuk menempel, ✦ untuk ditanyakan ke AI.\n"
-                + "• Tekan ⊞ di kiri atas untuk memilih AI dan mode (Tugas, Matematika, Perbaiki, Terjemah, Ringkas, Balas).\n"
+
                 + "• Tahan huruf untuk mengetik angka/simbol kecil di pojoknya.", 13, C_TEXT));
 
         // ---- suara

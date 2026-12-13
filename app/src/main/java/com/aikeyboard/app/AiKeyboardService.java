@@ -85,9 +85,9 @@ public class AiKeyboardService extends InputMethodService {
             {"SYM", "COMMA", "GLOBE", "SPACE", ".", "ENTER"}};
     private static final String[][] LETTER_HINTS = {
             {"1", "2", "3", "4", "5", "6", "7", "8", "9", "0"},
-            {"@", "#", "$", "_", "&", "-", "+", "(", ")"},
-            {"", "*", "\"", "'", ":", ";", "!", "?", ""},
-            {"", "", "", "", "?", ""}};
+            {"", "", "", "", "", "", "", "", ""},
+            {"", "", "", "", "", "", "", "", ""},
+            {"", "", "", "", "", ""}};
     private static final String[][] SYMBOLS1 = {
             {"1", "2", "3", "4", "5", "6", "7", "8", "9", "0"},
             {"@", "#", "Rp", "_", "&", "-", "+", "(", ")", "/"},
@@ -119,7 +119,6 @@ public class AiKeyboardService extends InputMethodService {
     private LinearLayout root;          // kartu keyboard
     private LinearLayout sideLeft, sideRight, modePanel;
     private View dragHandle;
-    private TextView segKetik, segAi;
     private String kbMode = "normal";   // normal / left / right / float
     private int navInset = 0;
     private final int[] tmpLoc = new int[2];
@@ -130,7 +129,7 @@ public class AiKeyboardService extends InputMethodService {
     private View modelScroll;
     private String lastSource = "typed";       // typed / selection / clip / voice
     private final StringBuilder recent = new StringBuilder(); // karakter terakhir yang diketik (tanpa IPC)
-    private int pendingSel = 0;
+    private long lastOwnEdit = 0;
     private TextView aiStatus, aiAnswer;
     private ScrollView answerScroll;
     private TextView stopBtn;
@@ -410,7 +409,7 @@ public class AiKeyboardService extends InputMethodService {
         p.addView(t2);
         LinearLayout r2 = new LinearLayout(this);
         r2.setOrientation(LinearLayout.HORIZONTAL);
-        String[][] sizes = {{"Kecil", "46"}, {"Sedang", "52"}, {"Besar", "58"}};
+        String[][] sizes = {{"Kecil", "44"}, {"Sedang", "49"}, {"Besar", "55"}};
         for (String[] sz : sizes) {
             r2.addView(action(sz[0], v -> {
                 prefs.edit().putInt("key_h", Integer.parseInt(sz[1])).apply();
@@ -422,6 +421,7 @@ public class AiKeyboardService extends InputMethodService {
 
         LinearLayout r3 = new LinearLayout(this);
         r3.setOrientation(LinearLayout.HORIZONTAL);
+        r3.addView(action("Panel AI", v -> showAiPanel()), weight(1f, 44));
         r3.addView(action("Pengaturan", v -> openSettings()), weight(1f, 44));
         r3.addView(action("Kembali ke keyboard", v -> showKeys()), weight(1.4f, 44));
         p.addView(r3);
@@ -458,7 +458,7 @@ public class AiKeyboardService extends InputMethodService {
     }
 
     private int keyH() {
-        return dp(prefs.getInt("key_h", 52));
+        return dp(prefs.getInt("key_h", 49));
     }
 
     @Override
@@ -469,7 +469,7 @@ public class AiKeyboardService extends InputMethodService {
         layout = (cls == EditorInfo.TYPE_CLASS_NUMBER || cls == EditorInfo.TYPE_CLASS_PHONE) ? SYMBOLS1 : LETTERS;
         shiftState = SHIFT_OFF;
         recent.setLength(0);
-        pendingSel = 0;
+        lastOwnEdit = 0;
         if (keysContainer != null) {
             showKeys();
             renderKeys();
@@ -508,30 +508,6 @@ public class AiKeyboardService extends InputMethodService {
         bar.setPadding(dp(10), dp(6), dp(10), dp(6));
         bar.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)));
 
-        // tombol segmen  [ ✎ Ketik | ✦ AI ]
-        LinearLayout seg = new LinearLayout(this);
-        seg.setOrientation(LinearLayout.HORIZONTAL);
-        seg.setPadding(dp(3), dp(3), dp(3), dp(3));
-        GradientDrawable sb = new GradientDrawable();
-        sb.setColor(C_PILL);
-        sb.setCornerRadius(dp(22));
-        sb.setStroke(dp(1), 0xFF5C5C5C);
-        seg.setBackground(sb);
-        segKetik = segButton("✎  Ketik");
-        segAi = segButton("✦  AI");
-        segKetik.setOnClickListener(v -> {
-            haptic(v);
-            showKeys();
-        });
-        segAi.setOnClickListener(v -> {
-            haptic(v);
-            if (aiPanel.getVisibility() == View.VISIBLE) showKeys();
-            else showAiPanel();
-        });
-        seg.addView(segKetik, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)));
-        seg.addView(segAi, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)));
-        bar.addView(seg, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)));
-
         voiceText = new TextView(this);
         voiceText.setTextColor(C_BLUE);
         voiceText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
@@ -546,6 +522,11 @@ public class AiKeyboardService extends InputMethodService {
             haptic(v);
             if (modePanel.getVisibility() == View.VISIBLE) showKeys();
             else showPanel(modePanel);
+        });
+        layoutBtn.setOnLongClickListener(v -> {      // shortcut tersembunyi: tahan = panel AI
+            haptic(v);
+            showAiPanel();
+            return true;
         });
         LinearLayout.LayoutParams lb = new LinearLayout.LayoutParams(dp(42), dp(42));
         lb.rightMargin = dp(8);
@@ -598,22 +579,8 @@ public class AiKeyboardService extends InputMethodService {
         return bar;
     }
 
-    private TextView segButton(String label) {
-        TextView t = new TextView(this);
-        t.setText(label);
-        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        t.setTypeface(Typeface.DEFAULT_BOLD);
-        t.setGravity(Gravity.CENTER);
-        t.setPadding(dp(14), 0, dp(14), 0);
-        return t;
-    }
-
+    /** Tombol Ketik/AI sudah dihapus; dibiarkan kosong supaya pemanggil lama tetap aman. */
     private void refreshSegment(boolean aiOn) {
-        if (segKetik == null) return;
-        segKetik.setBackground(aiOn ? null : rounded(0xFFFFFFFF, dp(18)));
-        segKetik.setTextColor(aiOn ? 0xFFDDDDDD : 0xFF111111);
-        segAi.setBackground(aiOn ? rounded(0xFFFFFFFF, dp(18)) : null);
-        segAi.setTextColor(aiOn ? 0xFF111111 : 0xFFDDDDDD);
     }
 
     private IconView toolbarIcon(int icon, boolean circle) {
@@ -703,7 +670,7 @@ public class AiKeyboardService extends InputMethodService {
         actions.addView(kb, weight(0.8f));
         p.addView(actions);
 
-        aiStatus.setText("Pilih AI & mode, lalu tekan Tanya ketikan atau Tanya suara.");
+        aiStatus.setText("Pilih AI, mode, dan model. Tahan spasi untuk bertanya.");
         return p;
     }
 
@@ -1126,13 +1093,9 @@ public class AiKeyboardService extends InputMethodService {
         CharSequence sel = ic == null ? null : ic.getSelectedText(0);
         String text = getTypedText();
         if (TextUtils.isEmpty(text.trim())) {
-            String clip = getClipboardText();
-            if (!TextUtils.isEmpty(clip.trim())) {
-                lastSource = "clip";
-                ask(clip);
-                return;
-            }
-            showPanelMessage("Ketik pertanyaan dulu lalu tekan ✦ (atau tahan spasi). Bisa juga tahan ikon mic untuk bertanya pakai suara.");
+            // kolom kosong: buka panel AI (pilih AI, mode, model)
+            showPanelMessage("Panel AI. Ketik soal lalu TAHAN SPASI untuk bertanya, TAHAN tombol Suara untuk bertanya "
+                    + "pakai suara, atau buka papan klip lalu ketuk ✦ pada teks yang disalin.");
             return;
         }
         lastSource = (sel != null && sel.length() > 0) ? "selection" : "typed";
@@ -1374,21 +1337,21 @@ public class AiKeyboardService extends InputMethodService {
     private LinearLayout.LayoutParams keyParams(String k, int h) {
         float w;
         switch (k) {
-            case "SPACE": w = emojiMode ? 6f : 3.9f; break;
-            case "SHIFT": case "DEL": w = 1.4f; break;
-            case "SYM": case "SYM2": case "ABC": w = 1.45f; break;
-            case "ENTER": w = 1.6f; break;
+            case "SPACE": w = emojiMode ? 6f : 4.5f; break;
+            case "SHIFT": case "DEL": w = 1.58f; break;
+            case "SYM": case "SYM2": case "ABC": w = 1.58f; break;
+            case "ENTER": w = 1.58f; break;
             default: w = 1f;
         }
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, h, w);
-        lp.setMargins(dp(3), dp(5), dp(3), dp(5));
+        lp.setMargins(dp(3), dp(6), dp(3), dp(6));
         return lp;
     }
 
     private View makeKey(final String k, final String hint) {
         boolean special = isSpecial(k);
         FrameLayout key = new FrameLayout(this);
-        int radius = dp(12);
+        int radius = dp(7);
         key.setBackground(keyBg(special ? C_SPECIAL : C_KEY, radius));
 
         switch (k) {
@@ -1441,13 +1404,13 @@ public class AiKeyboardService extends InputMethodService {
                 TextView t = new TextView(this);
                 t.setText(prefs.getString("space_label", "Bahasa Indonesia"));
                 t.setTextColor(0xFFE6E6E6);
-                t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
                 FrameLayout.LayoutParams tl = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.START);
                 tl.setMargins(dp(10), 0, 0, dp(6));
                 key.addView(t, tl);
                 TextView ai = new TextView(this);
-                ai.setText("AI");
+                ai.setText("CNLI");
                 ai.setTextColor(0xFFE6E6E6);
                 ai.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
                 FrameLayout.LayoutParams al = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1469,20 +1432,25 @@ public class AiKeyboardService extends InputMethodService {
                         t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
                         key.setBackground(keyBg(C_SPECIAL, keyH() / 2));
                         break;
+                    case ".":
+                        t.setText(".");
+                        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
+                        t.setTypeface(Typeface.DEFAULT_BOLD);
+                        break;
                     default:
                         t.setText(k);
-                        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, k.length() > 1 ? 20 : 28);
+                        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, k.length() > 1 ? 20 : 29);
                 }
                 key.addView(t, matchParent());
                 if (!TextUtils.isEmpty(hint)) {
                     TextView h = new TextView(this);
                     h.setText(hint);
                     h.setTextColor(C_HINT);
-                    h.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                    h.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
                     h.setIncludeFontPadding(false);
                     FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
                             ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END);
-                    lp.setMargins(0, dp(4), dp(6), 0);
+                    lp.setMargins(0, dp(3), dp(5), 0);
                     key.addView(h, lp);
                 }
             }
@@ -1522,7 +1490,7 @@ public class AiKeyboardService extends InputMethodService {
                     ic.deleteSurroundingText(typed[0].length(), 0);
                     ic.commitText(hint, 1);
                     ic.endBatchEdit();
-                    pendingSel += 2;
+                    lastOwnEdit = System.currentTimeMillis();
                     trimRecent(typed[0].length());
                     recent.append(hint);
                 }
@@ -1646,7 +1614,7 @@ public class AiKeyboardService extends InputMethodService {
                     ic.deleteSurroundingText(1, 0);
                     ic.commitText(". ", 1);
                     ic.endBatchEdit();
-                    pendingSel += 2;
+                    lastOwnEdit = System.currentTimeMillis();
                     trimRecent(1);
                     recent.append(". ");
                 } else {
@@ -1668,7 +1636,7 @@ public class AiKeyboardService extends InputMethodService {
         InputConnection ic = getCurrentInputConnection();
         if (ic == null) return;
         ic.commitText(s, 1);
-        pendingSel++;
+        lastOwnEdit = System.currentTimeMillis();
         recent.append(s);
         if (recent.length() > 40) recent.delete(0, recent.length() - 20);
     }
@@ -1713,10 +1681,7 @@ public class AiKeyboardService extends InputMethodService {
     public void onUpdateSelection(int oldSelStart, int oldSelEnd, int newSelStart, int newSelEnd,
                                   int candidatesStart, int candidatesEnd) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd);
-        if (pendingSel > 0) {
-            pendingSel--;
-            return;
-        }
+        if (System.currentTimeMillis() - lastOwnEdit < 400) return;   // perubahan dari ketikan sendiri
         // kursor dipindah oleh pengguna / aplikasi: catatan lokal tidak berlaku lagi
         recent.setLength(0);
         if (newSelStart == 0 && newSelEnd == 0) autoCaps();
@@ -1733,14 +1698,14 @@ public class AiKeyboardService extends InputMethodService {
             ic.performEditorAction(action);
         } else {
             ic.commitText("\n", 1);
-            pendingSel++;
+            lastOwnEdit = System.currentTimeMillis();
         }
     }
 
     /** Hapus memakai tombol DEL asli: cepat, aman untuk emoji dan teks yang diblok. */
     private void deleteOne() {
         sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL);
-        pendingSel++;
+        lastOwnEdit = System.currentTimeMillis();
         trimRecent(1);
     }
 

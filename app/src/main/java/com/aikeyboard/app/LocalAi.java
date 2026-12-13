@@ -76,6 +76,7 @@ public final class LocalAi {
     }
 
     public static boolean isDownloaded(Context ctx, Model m) {
+        if (downloadId(ctx, m) >= 0) downloadProgress(ctx, m);   // bereskan status unduhan yang sudah selesai
         File f = modelFile(ctx, m);
         return f.exists() && f.length() >= m.size * 0.98 && downloadId(ctx, m) < 0;
     }
@@ -95,7 +96,7 @@ public final class LocalAi {
         DownloadManager dm = (DownloadManager) ctx.getSystemService(Context.DOWNLOAD_SERVICE);
         DownloadManager.Request r = new DownloadManager.Request(Uri.parse(m.url));
         r.setTitle("Model AI: " + m.name);
-        r.setDescription("AI Keyboard sedang mengunduh model AI");
+        r.setDescription("CNLI Keyboard sedang mengunduh model AI");
         r.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
         r.setDestinationInExternalFilesDir(ctx, "models", m.file);
         long id = dm.enqueue(r);
@@ -185,7 +186,7 @@ public final class LocalAi {
     /** Memuat model ke memori (dipanggil di thread latar belakang). */
     public static void ensureLoaded(Context ctx) throws Exception {
         Model m = activeModel(ctx);
-        if (m == null) throw new Exception("Belum ada model AI di HP. Unduh dulu di aplikasi AI Keyboard → AI di HP.");
+        if (m == null) throw new Exception("Belum ada model AI di HP. Unduh dulu di aplikasi CNLI Keyboard → AI di HP.");
         synchronized (LOCK) {
             if (!LlamaNative.ensureLoaded()) {
                 throw new Exception("Mesin AI di HP gagal dimuat: " + LlamaNative.loadErrorMessage());

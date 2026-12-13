@@ -1,4 +1,4 @@
-# AI Keyboard (Android)
+# CNLI Keyboard (Android)
 
 Keyboard Android dengan **Asisten AI di dalam keyboard**. Ketik pertanyaan atau salin (copy) teks, lalu tekan tombol di atas keyboard. Jawaban muncul langsung di keyboard tanpa membuka aplikasi lain.
 

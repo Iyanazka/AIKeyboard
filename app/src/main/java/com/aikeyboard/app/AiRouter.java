@@ -193,7 +193,7 @@ public class AiRouter {
         }
 
         if (!tried && notes.length() == 0) {
-            l.onDone(false, null, "Belum ada AI yang siap. Buka aplikasi AI Keyboard: isi API key (Groq/Gemini gratis) "
+            l.onDone(false, null, "Belum ada AI yang siap. Buka aplikasi CNLI Keyboard: isi API key (Groq/Gemini gratis) "
                     + "atau unduh model di bagian AI di HP.", "");
         } else {
             l.onDone(false, null, "Tidak ada AI yang bisa menjawab.\n" + notes, notes.toString());
@@ -532,7 +532,16 @@ public class AiRouter {
         JSONObject body = new JSONObject();
         body.put("model", model);
         body.put("stream", true);
-        body.put("max_tokens", MAX_TOKENS);
+        boolean openai = base.contains("api.openai.com");
+        String ml = model.toLowerCase(Locale.ROOT);
+        boolean reasoning = openai && (ml.startsWith("gpt-5") || ml.startsWith("o3") || ml.startsWith("o4"));
+        if (openai) {
+            // model OpenAI baru memakai max_completion_tokens; model "berpikir" diberi usaha rendah agar cepat
+            body.put("max_completion_tokens", reasoning ? 3000 : MAX_TOKENS);
+            if (reasoning) body.put("reasoning_effort", "low");
+        } else {
+            body.put("max_tokens", MAX_TOKENS);
+        }
         body.put("messages", new JSONArray()
                 .put(new JSONObject().put("role", "system").put("content", system))
                 .put(new JSONObject().put("role", "user").put("content", user)));
