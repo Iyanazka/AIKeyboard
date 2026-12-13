@@ -1,15 +1,23 @@
 package com.aikeyboard.app;
 
+import android.Manifest;
 import android.content.ClipData;
+import android.content.ClipDescription;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
 import android.inputmethodservice.InputMethodService;
 import android.os.Build;
+import android.os.Bundle;
+import android.os.PersistableBundle;
+import android.speech.RecognitionListener;
+import android.speech.RecognizerIntent;
+import android.speech.SpeechRecognizer;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.TextUtils;
@@ -33,6 +41,10 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONArray;
+
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -41,7 +53,8 @@ import java.util.concurrent.Executors;
  * Shortcut AI:
  *  - tombol ⊞ (kiri atas)  : buka panel AI (pilih AI & mode)
  *  - tombol ✦ (kanan atas) : tanya AI tentang teks yang sedang diketik
- *  - tombol 📋 (kanan atas): tanya AI tentang teks yang disalin
+ *  - tombol papan klip      : riwayat teks yang disalin (ketuk = tempel, AI = tanyakan)
+ *  - tombol mic: ketuk = suara jadi teks, tahan = tanya AI pakai suara
  *  - tahan SPASI            : tanya AI tentang teks yang diketik
  */
 public class AiKeyboardService extends InputMethodService {
@@ -105,6 +118,12 @@ public class AiKeyboardService extends InputMethodService {
     private ScrollView answerScroll;
     private TextView stopBtn;
     private IconView shiftIcon;
+    private LinearLayout clipPanel, clipList;
+    private IconView micIcon;
+    private TextView voiceText;
+    private SpeechRecognizer recognizer;
+    private boolean listening = false, voiceAsk = false;
+    private ClipboardManager.OnPrimaryClipChangedListener clipListener;
 
     private String[][] layout = LETTERS;
     private boolean emojiMode = false;
@@ -122,6 +141,11 @@ public class AiKeyboardService extends InputMethodService {
     public void onCreate() {
         super.onCreate();
         prefs = getSharedPreferences(AiRouter.PREFS, MODE_PRIVATE);
+        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) {
+            clipListener = this::captureClip;
+            cm.addPrimaryClipChangedListener(clipListener);
+        }
     }
 
     @Override
@@ -141,6 +165,10 @@ public class AiKeyboardService extends InputMethodService {
         aiPanel = buildAiPanel();
         aiPanel.setVisibility(View.GONE);
         body.addView(aiPanel, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        clipPanel = buildClipPanel();
+        clipPanel.setVisibility(View.GONE);
+        body.addView(clipPanel, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
         root.addView(body);
 
@@ -175,11 +203,21 @@ public class AiKeyboardService extends InputMethodService {
             autoCaps();
         }
         if (root != null) root.requestApplyInsets();
+        captureClip();
+    }
+
+    @Override
+    public void onFinishInputView(boolean finishingInput) {
+        super.onFinishInputView(finishingInput);
+        if (listening) stopVoice();
     }
 
     @Override
     public void onDestroy() {
         if (currentRouter != null) currentRouter.cancel();
+        if (recognizer != null) recognizer.destroy();
+        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null && clipListener != null) cm.removePrimaryClipChangedListener(clipListener);
         worker.shutdownNow();
         super.onDestroy();
     }
@@ -201,14 +239,35 @@ public class AiKeyboardService extends InputMethodService {
         });
         bar.addView(grid, new LinearLayout.LayoutParams(dp(42), dp(42)));
 
-        bar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
-
         IconView clip = toolbarIcon(IconView.CLIP, false);
         clip.setOnClickListener(v -> {
             haptic(v);
-            askFromClipboard();
+            toggleClipPanel();
         });
-        bar.addView(clip, new LinearLayout.LayoutParams(dp(46), dp(42)));
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(dp(46), dp(42));
+        clp.leftMargin = dp(6);
+        bar.addView(clip, clp);
+
+        voiceText = new TextView(this);
+        voiceText.setTextColor(C_BLUE);
+        voiceText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        voiceText.setSingleLine(true);
+        voiceText.setEllipsize(TextUtils.TruncateAt.START);
+        voiceText.setGravity(Gravity.CENTER);
+        voiceText.setPadding(dp(6), 0, dp(6), 0);
+        bar.addView(voiceText, new LinearLayout.LayoutParams(0, dp(42), 1f));
+
+        micIcon = toolbarIcon(IconView.MIC, false);
+        micIcon.setOnClickListener(v -> {
+            haptic(v);
+            startVoice(false);
+        });
+        micIcon.setOnLongClickListener(v -> {
+            haptic(v);
+            startVoice(true);
+            return true;
+        });
+        bar.addView(micIcon, new LinearLayout.LayoutParams(dp(46), dp(42)));
 
         IconView spark = toolbarIcon(IconView.SPARKLE, false);
         spark.setOnClickListener(v -> {
@@ -287,7 +346,7 @@ public class AiKeyboardService extends InputMethodService {
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
         actions.addView(action("Tanya ketikan", v -> askFromTyped()), weight(1.3f));
-        actions.addView(action("Tanya salinan", v -> askFromClipboard()), weight(1.3f));
+        actions.addView(action("Tanya suara", v -> startVoice(true)), weight(1.2f));
         actions.addView(action("Sisipkan", v -> insertAnswer(false)), weight(1f));
         actions.addView(action("Ganti", v -> insertAnswer(true)), weight(0.8f));
         actions.addView(action("Salin", v -> copyAnswer()), weight(0.8f));
@@ -303,7 +362,7 @@ public class AiKeyboardService extends InputMethodService {
         actions.addView(kb, weight(0.8f));
         p.addView(actions);
 
-        aiStatus.setText("Pilih AI & mode, lalu tekan Tanya ketikan / Tanya salinan.");
+        aiStatus.setText("Pilih AI & mode, lalu tekan Tanya ketikan atau Tanya suara.");
         return p;
     }
 
@@ -336,21 +395,319 @@ public class AiKeyboardService extends InputMethodService {
     }
 
     private void showAiPanel() {
-        int h = keysContainer.getHeight();
-        if (h <= 0) h = dp(4 * 58 + 6);
-        ViewGroup.LayoutParams lp = aiPanel.getLayoutParams();
-        lp.height = h;
-        aiPanel.setLayoutParams(lp);
-        keysContainer.setVisibility(View.INVISIBLE);
-        aiPanel.setVisibility(View.VISIBLE);
+        showPanel(aiPanel);
         refreshChips();
         if ("device".equals(AiRouter.choice(prefs))) preloadLocal();
+    }
+
+    private void showPanel(View panel) {
+        int h = keysContainer.getHeight();
+        if (h <= 0) h = dp(4 * 66 + 6);
+        for (View p : new View[]{aiPanel, clipPanel}) {
+            ViewGroup.LayoutParams lp = p.getLayoutParams();
+            lp.height = h;
+            p.setLayoutParams(lp);
+            p.setVisibility(p == panel ? View.VISIBLE : View.GONE);
+        }
+        keysContainer.setVisibility(View.INVISIBLE);
     }
 
     private void showKeys() {
         if (aiPanel == null) return;
         aiPanel.setVisibility(View.GONE);
+        clipPanel.setVisibility(View.GONE);
         keysContainer.setVisibility(View.VISIBLE);
+    }
+
+    private void toggleClipPanel() {
+        if (clipPanel.getVisibility() == View.VISIBLE) {
+            showKeys();
+        } else {
+            captureClip();
+            renderClipList();
+            showPanel(clipPanel);
+        }
+    }
+
+    // ================================================================ papan klip
+
+    private static final int CLIP_MAX = 30;
+
+    private List<String> loadClips() {
+        List<String> out = new ArrayList<>();
+        try {
+            JSONArray a = new JSONArray(prefs.getString("clip_history", "[]"));
+            for (int i = 0; i < a.length(); i++) out.add(a.getString(i));
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    private void saveClips(List<String> list) {
+        JSONArray a = new JSONArray();
+        for (int i = 0; i < list.size() && i < CLIP_MAX; i++) a.put(list.get(i));
+        prefs.edit().putString("clip_history", a.toString()).apply();
+    }
+
+    /** Simpan isi clipboard terbaru ke riwayat (kecuali yang ditandai sensitif seperti password). */
+    private void captureClip() {
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm == null || !cm.hasPrimaryClip()) return;
+            ClipData clip = cm.getPrimaryClip();
+            if (clip == null || clip.getItemCount() == 0) return;
+            ClipDescription d = clip.getDescription();
+            if (d != null && Build.VERSION.SDK_INT >= 24) {
+                PersistableBundle ex = d.getExtras();
+                if (ex != null && ex.getBoolean("android.content.extra.IS_SENSITIVE", false)) return;
+            }
+            CharSequence t = clip.getItemAt(0).coerceToText(this);
+            if (t == null) return;
+            String txt = t.toString();
+            if (txt.trim().isEmpty() || txt.length() > 5000) return;
+            List<String> list = loadClips();
+            list.remove(txt);
+            list.add(0, txt);
+            saveClips(list);
+            if (clipPanel != null && clipPanel.getVisibility() == View.VISIBLE) renderClipList();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private LinearLayout buildClipPanel() {
+        LinearLayout p = new LinearLayout(this);
+        p.setOrientation(LinearLayout.VERTICAL);
+        p.setBackgroundColor(C_BG);
+        p.setPadding(dp(6), dp(4), dp(6), dp(4));
+
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = new TextView(this);
+        title.setText("Papan klip");
+        title.setTextColor(C_TEXT);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        title.setPadding(dp(6), 0, 0, 0);
+        head.addView(title, new LinearLayout.LayoutParams(0, dp(40), 1f));
+        title.setGravity(Gravity.CENTER_VERTICAL);
+        TextView clear = action("Hapus semua", v -> {
+            saveClips(new ArrayList<>());
+            renderClipList();
+        });
+        head.addView(clear, new LinearLayout.LayoutParams(dp(110), dp(36)));
+        IconView kb = new IconView(this, IconView.KEYBOARD, C_TEXT);
+        kb.setSizeFrac(0.55f);
+        kb.setBackground(keyBg(C_SPECIAL));
+        kb.setOnClickListener(v -> {
+            haptic(v);
+            showKeys();
+        });
+        LinearLayout.LayoutParams kbl = new LinearLayout.LayoutParams(dp(52), dp(36));
+        kbl.leftMargin = dp(6);
+        head.addView(kb, kbl);
+        p.addView(head);
+
+        ScrollView sv = new ScrollView(this);
+        clipList = new LinearLayout(this);
+        clipList.setOrientation(LinearLayout.VERTICAL);
+        sv.addView(clipList);
+        p.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        return p;
+    }
+
+    private void renderClipList() {
+        if (clipList == null) return;
+        clipList.removeAllViews();
+        List<String> list = loadClips();
+        if (list.isEmpty()) {
+            TextView t = new TextView(this);
+            t.setText("Belum ada. Salin (copy) teks di aplikasi mana saja, nanti muncul di sini.");
+            t.setTextColor(C_SUB);
+            t.setPadding(dp(10), dp(16), dp(10), dp(16));
+            clipList.addView(t);
+            return;
+        }
+        for (final String item : list) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setBackground(rounded(0xFF333333, dp(10)));
+            LinearLayout.LayoutParams rl = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            rl.setMargins(dp(2), dp(3), dp(2), dp(3));
+
+            TextView t = new TextView(this);
+            t.setText(item);
+            t.setTextColor(C_TEXT);
+            t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            t.setMaxLines(3);
+            t.setEllipsize(TextUtils.TruncateAt.END);
+            t.setPadding(dp(12), dp(10), dp(8), dp(10));
+            t.setBackground(keyBg(0x00000000));
+            t.setOnClickListener(v -> {
+                haptic(v);
+                commit(item);
+            });
+            row.addView(t, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            IconView ai = new IconView(this, IconView.SPARKLE, C_BLUE);
+            ai.setSizeFrac(0.5f);
+            ai.setBackground(keyBg(0x00000000));
+            ai.setOnClickListener(v -> {
+                haptic(v);
+                ask(item);
+            });
+            row.addView(ai, new LinearLayout.LayoutParams(dp(44), dp(44)));
+
+            IconView del = new IconView(this, IconView.TRASH, C_SUB);
+            del.setSizeFrac(0.42f);
+            del.setBackground(keyBg(0x00000000));
+            del.setOnClickListener(v -> {
+                haptic(v);
+                List<String> l = loadClips();
+                l.remove(item);
+                saveClips(l);
+                renderClipList();
+            });
+            row.addView(del, new LinearLayout.LayoutParams(dp(40), dp(44)));
+            clipList.addView(row, rl);
+        }
+    }
+
+    // ================================================================ suara
+
+    private void startVoice(boolean ask) {
+        if (listening) {
+            stopVoice();
+            return;
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            Intent i = new Intent(this, SettingsActivity.class);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            i.putExtra("ask_mic", true);
+            startActivity(i);
+            toast("Izinkan mikrofon dulu, lalu coba lagi");
+            return;
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            showPanelMessage("Pengenal suara tidak tersedia di HP ini. Pastikan aplikasi Google terpasang dan aktif.");
+            return;
+        }
+        if (recognizer == null) {
+            recognizer = SpeechRecognizer.createSpeechRecognizer(this);
+            recognizer.setRecognitionListener(new VoiceListener());
+        }
+        voiceAsk = ask;
+        Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+        String lang = prefs.getString("voice_lang", "id-ID");
+        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang);
+        i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, lang);
+        i.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
+        i.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
+        try {
+            recognizer.startListening(i);
+            listening = true;
+            micIcon.setColor(C_BLUE);
+            voiceText.setText(ask ? "🎤 Ucapkan pertanyaan…" : "🎤 Bicara sekarang…");
+        } catch (Exception e) {
+            listening = false;
+            voiceText.setText("");
+            toast("Mic tidak bisa dipakai: " + e.getMessage());
+        }
+    }
+
+    private void stopVoice() {
+        listening = false;
+        if (recognizer != null) {
+            try {
+                recognizer.stopListening();
+            } catch (Exception ignored) {
+            }
+        }
+        if (micIcon != null) micIcon.setColor(0xFFE3E3E3);
+    }
+
+    private void endVoiceUi() {
+        listening = false;
+        if (micIcon != null) micIcon.setColor(0xFFE3E3E3);
+        if (voiceText != null) voiceText.setText("");
+    }
+
+    private class VoiceListener implements RecognitionListener {
+        @Override public void onReadyForSpeech(Bundle params) { }
+        @Override public void onBeginningOfSpeech() { }
+        @Override public void onRmsChanged(float rmsdB) { }
+        @Override public void onBufferReceived(byte[] buffer) { }
+        @Override public void onEndOfSpeech() {
+            if (voiceText != null) voiceText.setText("⏳ Memproses suara…");
+        }
+        @Override public void onEvent(int eventType, Bundle params) { }
+
+        @Override
+        public void onPartialResults(Bundle partial) {
+            String t = first(partial);
+            if (!t.isEmpty() && voiceText != null) voiceText.setText("🎤 " + t);
+        }
+
+        @Override
+        public void onResults(Bundle results) {
+            String t = first(results);
+            endVoiceUi();
+            if (t.isEmpty()) {
+                toast("Suara tidak terdengar, coba lagi");
+                return;
+            }
+            if (voiceAsk) {
+                ask(t);
+            } else {
+                InputConnection ic = getCurrentInputConnection();
+                if (ic == null) return;
+                CharSequence before = ic.getTextBeforeCursor(1, 0);
+                boolean needSpace = before != null && before.length() > 0 && !Character.isWhitespace(before.charAt(0));
+                String out = t;
+                if (before == null || before.length() == 0 || shiftState != SHIFT_OFF) {
+                    out = Character.toUpperCase(t.charAt(0)) + t.substring(1);
+                }
+                ic.commitText((needSpace ? " " : "") + out, 1);
+                if (shiftState == SHIFT_ONCE) {
+                    shiftState = SHIFT_OFF;
+                    updateShift();
+                }
+            }
+        }
+
+        @Override
+        public void onError(int error) {
+            endVoiceUi();
+            String msg;
+            switch (error) {
+                case SpeechRecognizer.ERROR_NO_MATCH:
+                case SpeechRecognizer.ERROR_SPEECH_TIMEOUT:
+                    msg = "Suara tidak terdengar, coba lagi";
+                    break;
+                case SpeechRecognizer.ERROR_NETWORK:
+                case SpeechRecognizer.ERROR_NETWORK_TIMEOUT:
+                    msg = "Pengenal suara butuh internet (atau unduh bahasa offline di setelan Google)";
+                    break;
+                case SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS:
+                    msg = "Izin mikrofon belum diberikan";
+                    break;
+                case SpeechRecognizer.ERROR_RECOGNIZER_BUSY:
+                    msg = "Mic sedang dipakai, coba lagi";
+                    break;
+                default:
+                    msg = "Suara gagal dikenali (kode " + error + ")";
+            }
+            toast(msg);
+        }
+
+        private String first(Bundle b) {
+            if (b == null) return "";
+            ArrayList<String> r = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+            return (r == null || r.isEmpty() || r.get(0) == null) ? "" : r.get(0).trim();
+        }
     }
 
     private void preloadLocal() {
@@ -373,16 +730,7 @@ public class AiKeyboardService extends InputMethodService {
                 ask(clip);
                 return;
             }
-            showPanelMessage("Ketik pertanyaan dulu di kolom, lalu tekan ✦ (atau tahan spasi).");
-            return;
-        }
-        ask(text);
-    }
-
-    private void askFromClipboard() {
-        String text = getClipboardText();
-        if (TextUtils.isEmpty(text.trim())) {
-            showPanelMessage("Clipboard kosong. Salin (copy) soal/teks dulu, lalu tekan ikon papan klip.");
+            showPanelMessage("Ketik pertanyaan dulu lalu tekan ✦ (atau tahan spasi). Bisa juga tahan ikon mic untuk bertanya pakai suara.");
             return;
         }
         ask(text);

@@ -11,7 +11,7 @@ import android.view.View;
 public class IconView extends View {
 
     public static final int GRID = 1, SPARKLE = 2, CLIP = 3, ENTER = 4, SHIFT = 5, SHIFT_LOCK = 6,
-            DEL = 7, EMOJI = 8, KEYBOARD = 9, GEAR = 10, STOP = 11;
+            DEL = 7, EMOJI = 8, KEYBOARD = 9, GEAR = 10, STOP = 11, MIC = 12, TRASH = 13;
 
     private int icon;
     private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -150,6 +150,24 @@ public class IconView extends View {
                             cx + (float) Math.cos(a) * s * 0.5f, cy + (float) Math.sin(a) * s * 0.5f, p);
                 }
                 c.drawCircle(cx, cy, s * 0.33f, p);
+                break;
+            }
+            case MIC: {
+                float mw = s * 0.36f;
+                c.drawRoundRect(new RectF(cx - mw / 2f, t, cx + mw / 2f, cy + s * 0.12f), mw / 2f, mw / 2f, p);
+                c.drawArc(new RectF(cx - s * 0.36f, cy - s * 0.3f, cx + s * 0.36f, cy + s * 0.32f), 0, 180, false, p);
+                c.drawLine(cx, cy + s * 0.32f, cx, b, p);
+                c.drawLine(cx - s * 0.2f, b, cx + s * 0.2f, b, p);
+                break;
+            }
+            case TRASH: {
+                c.drawLine(l, t + s * 0.15f, r, t + s * 0.15f, p);
+                c.drawLine(cx - s * 0.15f, t, cx + s * 0.15f, t, p);
+                path.moveTo(l + s * 0.12f, t + s * 0.15f);
+                path.lineTo(l + s * 0.2f, b);
+                path.lineTo(r - s * 0.2f, b);
+                path.lineTo(r - s * 0.12f, t + s * 0.15f);
+                c.drawPath(path, p);
                 break;
             }
             case STOP: {

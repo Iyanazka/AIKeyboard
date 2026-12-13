@@ -1,9 +1,11 @@
 package com.aikeyboard.app;
 
+import android.Manifest;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
@@ -47,7 +49,8 @@ public class SettingsActivity extends Activity {
     private final Map<String, LinearLayout> modelButtons = new HashMap<>();
     private LinearLayout choiceRow;
     private EditText order, gap;
-    private TextView status, testOut;
+    private TextView status, testOut, micStatus;
+    private LinearLayout langRow;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Runnable poll = new Runnable() {
@@ -89,9 +92,31 @@ public class SettingsActivity extends Activity {
         // ---- cara pakai
         LinearLayout how = card(col, "Cara memakai AI");
         how.addView(text("• Ketik soal, lalu tekan ✦ di kanan atas keyboard (atau TAHAN tombol spasi).\n"
-                + "• Salin (copy) soal dari mana saja, lalu tekan ikon papan klip di kanan atas.\n"
+                + "• Ketuk ikon mic = suara jadi teks. TAHAN ikon mic = bertanya ke AI pakai suara, langsung dijawab.\n"
+                + "• Ikon papan klip = riwayat teks yang disalin. Ketuk untuk menempel, ✦ untuk ditanyakan ke AI.\n"
                 + "• Tekan ⊞ di kiri atas untuk memilih AI dan mode (Tugas, Matematika, Perbaiki, Terjemah, Ringkas, Balas).\n"
                 + "• Tahan huruf untuk mengetik angka/simbol kecil di pojoknya.", 13, C_TEXT));
+
+        // ---- suara
+        LinearLayout voice = card(col, "Suara (mic)");
+        micStatus = text("", 14, C_TEXT);
+        voice.addView(micStatus);
+        voice.addView(button("Izinkan mikrofon", v -> requestMic()));
+        voice.addView(text("Bahasa suara:", 12, C_SUB));
+        langRow = new LinearLayout(this);
+        langRow.setOrientation(LinearLayout.HORIZONTAL);
+        voice.addView(langRow);
+        String[][] langs = {{"id-ID", "Indonesia"}, {"en-US", "English"}, {"jv-ID", "Jawa"}};
+        for (String[] lg : langs) {
+            Button lb = smallButton(lg[1], v -> {
+                prefs.edit().putString("voice_lang", lg[0]).apply();
+                refreshLang();
+            });
+            lb.setTag(lg[0]);
+            langRow.addView(lb);
+        }
+        voice.addView(text("Suara diubah jadi teks oleh layanan pengenal suara Google di HP. "
+                + "Untuk dipakai tanpa internet, unduh bahasa offline di setelan Google → Suara.", 12, C_SUB));
 
         // ---- 2. pilihan AI
         LinearLayout ch = card(col, "2. Pilihan AI");
@@ -150,12 +175,45 @@ public class SettingsActivity extends Activity {
 
         setContentView(sv);
         refreshChoice();
+        refreshLang();
+        if (getIntent() != null && getIntent().getBooleanExtra("ask_mic", false)) requestMic();
+    }
+
+    private void requestMic() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            Toast.makeText(this, "Mikrofon sudah diizinkan", Toast.LENGTH_SHORT).show();
+            refreshMic();
+            return;
+        }
+        requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 7);
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        refreshMic();
+    }
+
+    private void refreshMic() {
+        boolean ok = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+        micStatus.setText(ok ? "✅ Mikrofon diizinkan" : "⬜ Mikrofon belum diizinkan");
+    }
+
+    private void refreshLang() {
+        String cur = prefs.getString("voice_lang", "id-ID");
+        for (int i = 0; i < langRow.getChildCount(); i++) {
+            Button b = (Button) langRow.getChildAt(i);
+            String tag = (String) b.getTag();
+            String label = b.getText().toString().replace("● ", "");
+            b.setText(tag.equals(cur) ? "● " + label : label);
+        }
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         refreshStatus();
+        refreshMic();
         main.post(poll);
     }
 

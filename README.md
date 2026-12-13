@@ -6,6 +6,8 @@ Keyboard Android dengan **Asisten AI di dalam keyboard**. Ketik pertanyaan atau 
 - Tampilan mirip Gboard: angka & simbol di pojok tombol (tahan untuk mengetik), emoji, huruf besar otomatis, spasi 2x = titik.
 - Keyboard dinaikkan di atas garis navigasi HP (jaraknya bisa diatur).
 - AI tersembunyi lewat shortcut: ⊞ (kiri atas) panel AI, ✦ (kanan atas) tanya teks yang diketik, ikon papan klip = tanya teks yang disalin, **tahan spasi** = tanya AI.
+- **Papan klip**: riwayat teks yang disalin; ketuk untuk menempel, ✦ untuk ditanyakan ke AI.
+- **Suara**: ketuk mic = suara jadi teks; tahan mic = bertanya ke AI pakai suara dan langsung dijawab.
 - Pilihan AI: Otomatis, Groq, Gemini, ChatGPT, Claude, **AI di HP**.
 - Jawaban **streaming** sehingga teks langsung muncul; Groq jadi pilihan pertama karena paling cepat.
 - Mode khusus belajar: Tugas, Matematika (langkah demi langkah), Perbaiki, Terjemah, Ringkas, Balas. AI tidak dipakai untuk membuat kode atau gambar.
