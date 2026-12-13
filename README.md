@@ -19,5 +19,10 @@ Keyboard Android dengan **Asisten AI di dalam keyboard**. Ketik pertanyaan atau 
 - **2 API key per AI**: mode 2 API (kalau API 1 kena limit otomatis pakai API 2) atau mode 1 API.
 - **Pengunduh model baru**: 4 koneksi paralel, otomatis menyambung & melanjutkan kalau koneksi putus, tetap jalan saat layar mati.
 
+- **Saran kata & koreksi otomatis** (bisa dinyalakan/dimatikan) untuk 12 bahasa: Indonesia, English, Melayu, Español, Français, Deutsch, Português, Italiano, Nederlands, Türkçe, Filipino, Polski. Hapus sekali setelah koreksi = kembalikan kata asli.
+- **Area tombol baru**: satu tampilan cepat, sela antar tombol ikut bisa disentuh, mendukung dua jempol sekaligus.
+
+Daftar kata: [FrequencyWords](https://github.com/hermitdave/FrequencyWords) oleh Hermit Dave, CC BY-SA 4.0.
+
 ## Build
 GitHub Actions otomatis membangun APK (arm64) setiap ada perubahan, lalu menerbitkannya di halaman **Releases**.

@@ -55,6 +55,8 @@ public class SettingsActivity extends Activity {
     private LinearLayout choiceRow;
     private EditText order, gap;
     private TextView status, testOut, micStatus;
+    private Button acToggle, sgToggle;
+    private LinearLayout dictLangs;
     private LinearLayout langRow;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -107,6 +109,34 @@ public class SettingsActivity extends Activity {
                 + "• Ikon papan klip = riwayat teks yang disalin. Ketuk untuk menempel, ✦ untuk ditanyakan ke AI.\n"
 
                 + "• Tahan huruf untuk mengetik angka/simbol kecil di pojoknya.", 13, C_TEXT));
+
+        // ---- koreksi otomatis & saran kata
+        LinearLayout ac = card(col, "Koreksi otomatis & saran kata");
+        acToggle = button("", v -> {
+            prefs.edit().putBoolean("autocorrect_on", !prefs.getBoolean("autocorrect_on", true)).apply();
+            refreshTyping();
+        });
+        ac.addView(acToggle);
+        sgToggle = button("", v -> {
+            prefs.edit().putBoolean("suggest_on", !prefs.getBoolean("suggest_on", true)).apply();
+            refreshTyping();
+        });
+        ac.addView(sgToggle);
+        ac.addView(text("Bahasa kamus (untuk saran & koreksi):", 12, C_SUB));
+        dictLangs = new LinearLayout(this);
+        dictLangs.setOrientation(LinearLayout.VERTICAL);
+        ac.addView(dictLangs);
+        for (String[] lg : Dictionary.LANGS) {
+            Button lgb = button(lg[1], v -> {
+                prefs.edit().putString("dict_lang", lg[0]).apply();
+                refreshTyping();
+            });
+            lgb.setTag(lg[0]);
+            dictLangs.addView(lgb);
+        }
+        ac.addView(text("Tips: kalau kata Anda dikoreksi padahal benar, tekan hapus (⌫) sekali tepat setelahnya, "
+                + "kata asli kembali dan diingat. Bahasa juga bisa diganti cepat di keyboard lewat tombol mode. "
+                + "Daftar kata: FrequencyWords oleh Hermit Dave (CC BY-SA 4.0).", 12, C_SUB));
 
         // ---- suara
         LinearLayout voice = card(col, "Suara (mic)");
@@ -221,6 +251,7 @@ public class SettingsActivity extends Activity {
         refreshChoice();
         refreshLang();
         refreshToggles();
+        refreshTyping();
         if (getIntent() != null && getIntent().getBooleanExtra("ask_mic", false)) requestMic();
     }
 
@@ -242,6 +273,17 @@ public class SettingsActivity extends Activity {
     private void refreshMic() {
         boolean ok = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
         micStatus.setText(ok ? "✅ Mikrofon diizinkan" : "⬜ Mikrofon belum diizinkan");
+    }
+
+    private void refreshTyping() {
+        acToggle.setText((prefs.getBoolean("autocorrect_on", true) ? "☑ " : "☐ ") + "Koreksi otomatis (saat menekan spasi)");
+        sgToggle.setText((prefs.getBoolean("suggest_on", true) ? "☑ " : "☐ ") + "Tampilkan saran kata di atas keyboard");
+        String cur = prefs.getString("dict_lang", "id");
+        for (int i = 0; i < dictLangs.getChildCount(); i++) {
+            Button b = (Button) dictLangs.getChildAt(i);
+            String code = (String) b.getTag();
+            b.setText((code.equals(cur) ? "● " : "○ ") + Dictionary.langName(code));
+        }
     }
 
     private void refreshToggles() {

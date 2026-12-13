@@ -45,8 +45,11 @@ public class IconView extends View {
     @Override
     protected void onDraw(Canvas c) {
         float w = getWidth(), h = getHeight();
-        float s = Math.min(w, h) * sizeFrac;     // ukuran ikon
-        float cx = w / 2f, cy = h / 2f;
+        drawIcon(c, icon, w / 2f, h / 2f, Math.min(w, h) * sizeFrac, p, path);
+    }
+
+    /** Menggambar ikon di posisi (cx, cy) dengan ukuran s. Dipakai juga oleh KeyboardView. */
+    public static void drawIcon(Canvas c, int icon, float cx, float cy, float s, Paint p, Path path) {
         float l = cx - s / 2f, t = cy - s / 2f, r = cx + s / 2f, b = cy + s / 2f;
         float sw = Math.max(2f, s / 11f);
         p.setStrokeWidth(sw);
@@ -64,8 +67,8 @@ public class IconView extends View {
                 break;
             }
             case SPARKLE: {
-                star(cx - s * 0.08f, cy + s * 0.05f, s * 0.42f);
-                star(r - s * 0.08f, t + s * 0.1f, s * 0.16f);
+                star(path, cx - s * 0.08f, cy + s * 0.05f, s * 0.42f);
+                star(path, r - s * 0.08f, t + s * 0.1f, s * 0.16f);
                 p.setStyle(Paint.Style.FILL);
                 c.drawPath(path, p);
                 break;
@@ -219,7 +222,7 @@ public class IconView extends View {
         }
     }
 
-    private void star(float x, float y, float rad) {
+    private static void star(Path path, float x, float y, float rad) {
         float in = rad * 0.28f;
         path.moveTo(x, y - rad);
         path.quadTo(x + in * 0.4f, y - in * 0.4f, x + rad, y);

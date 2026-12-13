@@ -134,6 +134,16 @@ public class AiKeyboardService extends InputMethodService {
     private ScrollView answerScroll;
     private TextView stopBtn;
     private IconView shiftIcon;
+    private KeyboardView kbView;
+    private View toolbarIcons;
+    private LinearLayout suggestBar;
+    private final TextView[] suggestViews = new TextView[3];
+    private final ExecutorService suggestWorker = Executors.newSingleThreadExecutor();
+    private final StringBuilder word = new StringBuilder();   // kata yang sedang diketik
+    private volatile int suggestSeq = 0;
+    private Dictionary.Result lastResult;
+    private String undoOriginal = null, undoCorrected = null, undoSep = null;   // untuk membatalkan autocorrect
+    private boolean suggestAllowed = true;
     private LinearLayout clipPanel, clipList;
     private IconView micIcon;
     private TextView voiceText;
@@ -175,7 +185,13 @@ public class AiKeyboardService extends InputMethodService {
         // pegangan untuk menggeser keyboard melayang
         dragHandle = buildDragHandle();
         root.addView(dragHandle);
-        root.addView(buildToolbar());
+        FrameLayout top = new FrameLayout(this);
+        toolbarIcons = buildToolbar();
+        top.addView(toolbarIcons);
+        suggestBar = buildSuggestBar();
+        suggestBar.setVisibility(View.GONE);
+        top.addView(suggestBar, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)));
+        root.addView(top);
 
         LinearLayout bodyRow = new LinearLayout(this);
         bodyRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -419,13 +435,58 @@ public class AiKeyboardService extends InputMethodService {
         }
         p.addView(r2);
 
+        LinearLayout r4 = new LinearLayout(this);
+        r4.setOrientation(LinearLayout.HORIZONTAL);
+        final TextView acBtn = action("", null);
+        final TextView sgBtn = action("", null);
+        final TextView lgBtn = action("", null);
+        Runnable refresh = () -> {
+            acBtn.setText((prefs.getBoolean("autocorrect_on", true) ? "☑" : "☐") + " Koreksi otomatis");
+            sgBtn.setText((prefs.getBoolean("suggest_on", true) ? "☑" : "☐") + " Saran kata");
+            lgBtn.setText("🌐 " + Dictionary.langName(lang()));
+        };
+        acBtn.setOnClickListener(v -> {
+            haptic(v);
+            prefs.edit().putBoolean("autocorrect_on", !prefs.getBoolean("autocorrect_on", true)).apply();
+            refresh.run();
+        });
+        sgBtn.setOnClickListener(v -> {
+            haptic(v);
+            prefs.edit().putBoolean("suggest_on", !prefs.getBoolean("suggest_on", true)).apply();
+            refresh.run();
+        });
+        lgBtn.setOnClickListener(v -> {
+            haptic(v);
+            // ganti ke bahasa berikutnya
+            String cur = lang();
+            int idx = 0;
+            for (int i = 0; i < Dictionary.LANGS.length; i++) if (Dictionary.LANGS[i][0].equals(cur)) idx = i;
+            String next = Dictionary.LANGS[(idx + 1) % Dictionary.LANGS.length][0];
+            prefs.edit().putString("dict_lang", next).apply();
+            refresh.run();
+            preloadDictionary();
+            if (kbView != null) kbView.setSpaceLabels(Dictionary.langName(next), "CNLI");
+        });
+        refresh.run();
+        r4.addView(acBtn, weight(1.2f, 44));
+        r4.addView(sgBtn, weight(1f, 44));
+        r4.addView(lgBtn, weight(1.2f, 44));
+        p.addView(r4);
+
         LinearLayout r3 = new LinearLayout(this);
         r3.setOrientation(LinearLayout.HORIZONTAL);
         r3.addView(action("Panel AI", v -> showAiPanel()), weight(1f, 44));
         r3.addView(action("Pengaturan", v -> openSettings()), weight(1f, 44));
         r3.addView(action("Kembali ke keyboard", v -> showKeys()), weight(1.4f, 44));
         p.addView(r3);
-        return p;
+        // dibungkus ScrollView supaya semua pilihan tetap terlihat
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setBackgroundColor(C_BG);
+        ScrollView sv = new ScrollView(this);
+        sv.addView(p);
+        wrap.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        return wrap;
     }
 
     private View modeButton(int icon, String label, String mode) {
@@ -470,6 +531,18 @@ public class AiKeyboardService extends InputMethodService {
         shiftState = SHIFT_OFF;
         recent.setLength(0);
         lastOwnEdit = 0;
+        int var = info.inputType & EditorInfo.TYPE_MASK_VARIATION;
+        boolean password = cls == EditorInfo.TYPE_CLASS_TEXT && (var == EditorInfo.TYPE_TEXT_VARIATION_PASSWORD
+                || var == EditorInfo.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD || var == EditorInfo.TYPE_TEXT_VARIATION_WEB_PASSWORD);
+        boolean noSug = (info.inputType & EditorInfo.TYPE_TEXT_FLAG_NO_SUGGESTIONS) != 0;
+        boolean special = cls == EditorInfo.TYPE_CLASS_TEXT && (var == EditorInfo.TYPE_TEXT_VARIATION_URI
+                || var == EditorInfo.TYPE_TEXT_VARIATION_EMAIL_ADDRESS || var == EditorInfo.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS);
+        suggestAllowed = cls == EditorInfo.TYPE_CLASS_TEXT && !password && !noSug && !special;
+        word.setLength(0);
+        undoOriginal = null;
+        lastResult = null;
+        showSuggestBar(false);
+        preloadDictionary();
         if (keysContainer != null) {
             showKeys();
             renderKeys();
@@ -499,6 +572,170 @@ public class AiKeyboardService extends InputMethodService {
     }
 
     // ================================================================ toolbar
+
+    // ================================================================ saran kata & koreksi otomatis
+
+    private LinearLayout buildSuggestBar() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setBackgroundColor(C_TOOLBAR);
+        int[] order = {1, 0, 2};   // kiri, tengah, kanan  (indeks saran)
+        for (int i = 0; i < 3; i++) {
+            if (i > 0) {
+                View div = new View(this);
+                div.setBackgroundColor(0xFF555555);
+                bar.addView(div, new LinearLayout.LayoutParams(dp(1), dp(26)));
+            }
+            final int slot = order[i];
+            TextView t = new TextView(this);
+            t.setGravity(Gravity.CENTER);
+            t.setTextColor(C_TEXT);
+            t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
+            t.setSingleLine(true);
+            t.setEllipsize(TextUtils.TruncateAt.END);
+            t.setBackground(keyBg(0x00000000, dp(8)));
+            t.setOnClickListener(v -> {
+                haptic(v);
+                pickSuggestion(slot);
+            });
+            suggestViews[slot] = t;
+            bar.addView(t, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+        }
+        return bar;
+    }
+
+    private boolean suggestOn() {
+        return suggestAllowed && prefs.getBoolean("suggest_on", true) && layout == LETTERS && !emojiMode;
+    }
+
+    private boolean autocorrectOn() {
+        return suggestAllowed && prefs.getBoolean("autocorrect_on", true);
+    }
+
+    private String lang() {
+        return prefs.getString("dict_lang", "id");
+    }
+
+    /** Hitung saran untuk kata saat ini di thread terpisah (tidak menghambat ketikan). */
+    private void updateSuggestions() {
+        if (suggestBar == null) return;
+        if (!suggestOn() || word.length() == 0) {
+            showSuggestBar(false);
+            lastResult = null;
+            return;
+        }
+        final String w = word.toString();
+        final int seq = ++suggestSeq;
+        final String lang = lang();
+        suggestWorker.execute(() -> {
+            if (seq != suggestSeq) return;
+            Dictionary d = Dictionary.get(getApplicationContext(), lang);
+            final Dictionary.Result r = d.suggest(w);
+            main.post(() -> {
+                if (seq != suggestSeq || !w.contentEquals(word)) return;
+                lastResult = r;
+                renderSuggestions(r);
+            });
+        });
+    }
+
+    private void renderSuggestions(Dictionary.Result r) {
+        for (int i = 0; i < 3; i++) {
+            String txt = i < r.suggestions.size() ? r.suggestions.get(i) : "";
+            suggestViews[i].setText(txt);
+            boolean bold = i == 0 && r.autocorrect != null && autocorrectOn();
+            suggestViews[i].setTypeface(bold ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            suggestViews[i].setTextColor(bold ? 0xFFFFFFFF : 0xFFDDDDDD);
+        }
+        showSuggestBar(!r.suggestions.isEmpty());
+    }
+
+    private void showSuggestBar(boolean show) {
+        if (suggestBar == null) return;
+        if (listening) show = false;
+        suggestBar.setVisibility(show ? View.VISIBLE : View.GONE);
+        toolbarIcons.setVisibility(show ? View.INVISIBLE : View.VISIBLE);
+    }
+
+    /** Ketuk saran: ganti kata yang sedang diketik. */
+    private void pickSuggestion(int slot) {
+        Dictionary.Result r = lastResult;
+        if (r == null || slot >= r.suggestions.size() || word.length() == 0) return;
+        String pick = r.suggestions.get(slot);
+        boolean original = pick.startsWith("\"") && pick.endsWith("\"") && pick.length() >= 2;
+        if (original) {
+            pick = pick.substring(1, pick.length() - 1);
+            Dictionary d = Dictionary.peek(lang());
+            if (d != null) d.learn(pick);
+        }
+        replaceWord(word.length(), pick + " ");
+        resetWord();
+        autoCapsLocal();
+    }
+
+    private void replaceWord(int oldLen, String text) {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null) return;
+        ic.beginBatchEdit();
+        if (oldLen > 0) ic.deleteSurroundingText(oldLen, 0);
+        ic.commitText(text, 1);
+        ic.endBatchEdit();
+        lastOwnEdit = System.currentTimeMillis();
+        trimRecent(oldLen);
+        recent.append(text);
+    }
+
+    private void resetWord() {
+        word.setLength(0);
+        suggestSeq++;
+        lastResult = null;
+        showSuggestBar(false);
+    }
+
+    /** Dipanggil sebelum mengetik pemisah (spasi, titik, koma, enter): koreksi kata kalau perlu. */
+    private void finishWord(String sep) {
+        undoOriginal = null;
+        if (word.length() == 0) return;
+        String w = word.toString();
+        if (autocorrectOn() && layout == LETTERS) {
+            Dictionary.Result r = lastResult;
+            if (r == null || !w.equals(r.typed)) {
+                Dictionary d = Dictionary.peek(lang());
+                if (d != null && w.length() <= 30) r = d.suggest(w);   // hitung cepat kalau belum siap
+            }
+            if (r != null && r.autocorrect != null && !r.autocorrect.equals(w)) {
+                replaceWord(w.length(), r.autocorrect);
+                undoOriginal = w;
+                undoCorrected = r.autocorrect;
+                undoSep = sep;
+            }
+        }
+        resetWord();
+    }
+
+    /** Tombol hapus tepat setelah koreksi otomatis: kembalikan kata asli. */
+    private boolean undoAutocorrect() {
+        if (undoOriginal == null) return false;
+        String orig = undoOriginal, corr = undoCorrected, sep = undoSep;
+        undoOriginal = null;
+        int n = recent.length();
+        String expect = corr + sep;
+        if (n < expect.length() || !recent.substring(n - expect.length()).equals(expect)) return false;
+        replaceWord(expect.length(), orig);
+        Dictionary d = Dictionary.peek(lang());
+        if (d != null) d.learn(orig);
+        word.setLength(0);
+        word.append(orig);
+        updateSuggestions();
+        return true;
+    }
+
+    private void preloadDictionary() {
+        if (!prefs.getBoolean("suggest_on", true) && !prefs.getBoolean("autocorrect_on", true)) return;
+        final String lang = lang();
+        suggestWorker.execute(() -> Dictionary.get(getApplicationContext(), lang));
+    }
 
     private View buildToolbar() {
         LinearLayout bar = new LinearLayout(this);
@@ -1181,6 +1418,7 @@ public class AiKeyboardService extends InputMethodService {
     private void autoPaste(String answer, String provider) {
         InputConnection ic = getCurrentInputConnection();
         if (ic == null) return;
+        resetWord();
         boolean replace = prefs.getBoolean("replace_question", false);
         ic.beginBatchEdit();
         if (replace && "selection".equals(lastSource)) {
@@ -1280,22 +1518,98 @@ public class AiKeyboardService extends InputMethodService {
             renderEmoji();
             return;
         }
-        for (int r = 0; r < layout.length; r++) {
-            String[] row = layout[r];
-            LinearLayout line = new LinearLayout(this);
-            line.setOrientation(LinearLayout.HORIZONTAL);
-            int h = keyH();
-            boolean indent = layout == LETTERS && r == 1;
-            if (indent) line.addView(new View(this), new LinearLayout.LayoutParams(0, h, 0.5f));
-            for (int i = 0; i < row.length; i++) {
-                String hint = "";
-                if (layout == LETTERS && i < LETTER_HINTS[r].length) hint = LETTER_HINTS[r][i];
-                line.addView(makeKey(row[i], hint), keyParams(row[i], h));
-            }
-            if (indent) line.addView(new View(this), new LinearLayout.LayoutParams(0, h, 0.5f));
-            keysContainer.addView(line);
+        if (kbView == null) {
+            kbView = new KeyboardView(this);
+            kbView.cBg = C_BG;
+            kbView.cKey = C_KEY;
+            kbView.cSpecial = C_SPECIAL;
+            kbView.cPressed = C_KEY_PRESSED;
+            kbView.cEnter = C_ENTER;
+            kbView.setListener(new KeyboardView.Listener() {
+                @Override
+                public void onKeyDown(String code) {
+                    // tombol yang sering dipakai cepat langsung bekerja saat disentuh (urutan ketikan tetap benar)
+                    if (isCharKey(code)) {
+                        typeChar(code);
+                    } else if (code.equals("DEL")) {
+                        if (!undoAutocorrect()) deleteOne();
+                    } else if (actsOnDown(code)) {
+                        onKey(code);
+                    }
+                }
+
+                @Override
+                public void onKeyUp(String code, boolean longPressed) {
+                    if (!isCharKey(code) && !code.equals("DEL") && !actsOnDown(code) && !longPressed) onKey(code);
+                }
+
+                @Override
+                public void onLongPress(String code, String hint) {
+                    if (isCharKey(code)) {
+                        if (!TextUtils.isEmpty(hint)) replaceLastChar(hint);
+                    } else {
+                        AiKeyboardService.this.onLongPress(code, hint);
+                    }
+                }
+
+                @Override
+                public void onRepeat(String code) {
+                    deleteOne();
+                }
+
+                @Override
+                public boolean hasLongPress(String code, String hint) {
+                    if (isCharKey(code)) return !TextUtils.isEmpty(hint);
+                    switch (code) {
+                        case "SPACE": case "SHIFT": case "ENTER": case "COMMA": case "GLOBE": case "SYM": case "ABC":
+                            return true;
+                        default:
+                            return false;
+                    }
+                }
+            });
         }
+        // tombol DEL: hapus pertama terjadi saat disentuh
+        kbView.setRowHeight(keyH() + dp(12));
+        kbView.setSpaceLabels(Dictionary.langName(lang()), "CNLI");
+        kbView.setLayout(layout, layout == LETTERS ? LETTER_HINTS : null, layout == LETTERS ? 1 : -1, this::keyWeight);
+        keysContainer.addView(kbView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
         updateShift();
+    }
+
+    private static boolean actsOnDown(String code) {
+        return code.equals("SPACE") || code.equals("SHIFT") || code.equals("COMMA");
+    }
+
+    private float keyWeight(String k) {
+        switch (k) {
+            case "SPACE": return 4.5f;
+            case "SHIFT": case "DEL": case "SYM": case "SYM2": case "ABC": case "ENTER": return 1.58f;
+            default: return 1f;
+        }
+    }
+
+    /** Tahan huruf: ganti huruf yang baru diketik dengan karakter di pojoknya. */
+    private void replaceLastChar(String hint) {
+        InputConnection ic = getCurrentInputConnection();
+        if (ic == null || recent.length() == 0) return;
+        ic.beginBatchEdit();
+        ic.deleteSurroundingText(1, 0);
+        ic.commitText(hint, 1);
+        ic.endBatchEdit();
+        lastOwnEdit = System.currentTimeMillis();
+        trimRecent(1);
+        recent.append(hint);
+        if (word.length() > 0) word.setLength(word.length() - 1);
+        if (Character.isLetter(hint.charAt(0))) word.append(hint);
+        else finishWordNoCorrect();
+        updateSuggestions();
+    }
+
+    private void finishWordNoCorrect() {
+        undoOriginal = null;
+        resetWord();
     }
 
     private void renderEmoji() {
@@ -1553,16 +1867,27 @@ public class AiKeyboardService extends InputMethodService {
     private String typeChar(String k) {
         String out = k;
         if (layout == LETTERS && shiftState != SHIFT_OFF) out = k.toUpperCase();
+        char c0 = out.charAt(0);
+        boolean wordChar = Character.isLetterOrDigit(c0) || (c0 == '\'' && word.length() > 0) || (c0 == '-' && word.length() > 0);
+        if (!wordChar) finishWord(out);
+        else undoOriginal = null;
         commit(out);
+        if (wordChar) {
+            word.append(out);
+            updateSuggestions();
+        }
         if (shiftState == SHIFT_ONCE && layout == LETTERS) {
             shiftState = SHIFT_OFF;
             updateShift();
         }
+        if (c0 == '.' || c0 == '?' || c0 == '!') autoCapsLocal();
         return out;
     }
 
     private void onLongPress(String k, String hint) {
         if (k.equals("SPACE")) {
+            // spasi sudah terketik saat disentuh: hapus dulu, lalu tanya AI
+            if (recent.length() > 0 && recent.charAt(recent.length() - 1) == ' ') deleteOne();
             askFromTyped();               // shortcut AI tersembunyi
             return;
         }
@@ -1576,6 +1901,7 @@ public class AiKeyboardService extends InputMethodService {
             return;
         }
         if (k.equals("COMMA")) {
+            if (recent.length() > 0 && recent.charAt(recent.length() - 1) == ',') deleteOne();
             emojiMode = true;
             renderKeys();
             return;
@@ -1606,6 +1932,14 @@ public class AiKeyboardService extends InputMethodService {
                 return;
             case "SPACE": {
                 if (ic == null) return;
+                boolean hadWord = word.length() > 0;
+                finishWord(" ");
+                if (hadWord) {
+                    commit(" ");
+                    autoCapsLocal();
+                    return;
+                }
+                undoOriginal = null;
                 // spasi dua kali = titik (dicek dari catatan lokal, tanpa bertanya ke aplikasi)
                 int n = recent.length();
                 if (layout == LETTERS && n >= 2 && recent.charAt(n - 1) == ' '
@@ -1624,6 +1958,8 @@ public class AiKeyboardService extends InputMethodService {
                 return;
             }
             case "ENTER":
+                finishWord("\n");
+                undoOriginal = null;
                 handleEnter(ic);
                 recent.append('\n');
                 autoCapsLocal();
@@ -1684,6 +2020,8 @@ public class AiKeyboardService extends InputMethodService {
         if (System.currentTimeMillis() - lastOwnEdit < 400) return;   // perubahan dari ketikan sendiri
         // kursor dipindah oleh pengguna / aplikasi: catatan lokal tidak berlaku lagi
         recent.setLength(0);
+        undoOriginal = null;
+        if (word.length() > 0) resetWord();
         if (newSelStart == 0 && newSelEnd == 0) autoCaps();
     }
 
@@ -1704,30 +2042,18 @@ public class AiKeyboardService extends InputMethodService {
 
     /** Hapus memakai tombol DEL asli: cepat, aman untuk emoji dan teks yang diblok. */
     private void deleteOne() {
+        undoOriginal = null;
         sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL);
         lastOwnEdit = System.currentTimeMillis();
         trimRecent(1);
+        if (word.length() > 0) {
+            word.setLength(word.length() - 1);
+            updateSuggestions();
+        }
     }
 
     private void updateShift() {
-        if (layout != LETTERS || keysContainer == null || emojiMode) return;
-        boolean upper = shiftState != SHIFT_OFF;
-        for (int i = 0; i < keysContainer.getChildCount(); i++) {
-            View rowV = keysContainer.getChildAt(i);
-            if (!(rowV instanceof ViewGroup)) continue;
-            ViewGroup row = (ViewGroup) rowV;
-            for (int j = 0; j < row.getChildCount(); j++) {
-                View kv = row.getChildAt(j);
-                if (!(kv instanceof FrameLayout)) continue;
-                View first = ((FrameLayout) kv).getChildAt(0);
-                if (!(first instanceof TextView)) continue;
-                TextView t = (TextView) first;
-                CharSequence s = t.getText();
-                if (s.length() == 1 && Character.isLetter(s.charAt(0))) {
-                    t.setText(upper ? s.toString().toUpperCase() : s.toString().toLowerCase());
-                }
-            }
-        }
+        if (kbView != null) kbView.setShiftState(shiftState == SHIFT_LOCK ? 2 : shiftState == SHIFT_ONCE ? 1 : 0);
         if (shiftIcon != null) {
             shiftIcon.setIcon(shiftState == SHIFT_LOCK ? IconView.SHIFT_LOCK
                     : shiftState == SHIFT_ONCE ? IconView.SHIFT_ON : IconView.SHIFT);
