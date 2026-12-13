@@ -8,7 +8,10 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.graphics.Rect;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
 import android.inputmethodservice.InputMethodService;
@@ -21,6 +24,7 @@ import android.speech.SpeechRecognizer;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.TextUtils;
+import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
@@ -60,23 +64,25 @@ import java.util.concurrent.Executors;
 public class AiKeyboardService extends InputMethodService {
 
     // ---------------------------------------------------------------- warna (gaya Gboard gelap)
-    private static final int C_BG = 0xFF262626;
-    private static final int C_TOOLBAR = 0xFF151515;
-    private static final int C_KEY = 0xFF5B5B5B;
+    private static final int C_BG = 0xFF2B2B2B;
+    private static final int C_TOOLBAR = 0xFF2B2B2B;
+    private static final int C_KEY = 0xFF5A5A5A;
     private static final int C_KEY_PRESSED = 0xFF7E7E7E;
-    private static final int C_SPECIAL = 0xFF2F2F2F;
+    private static final int C_SPECIAL = 0xFF3D3D3D;
     private static final int C_TEXT = 0xFFFFFFFF;
-    private static final int C_HINT = 0xFFC9C9C9;
+    private static final int C_HINT = 0xFFD0D0D0;
     private static final int C_SUB = 0xFFAAAAAA;
     private static final int C_BLUE = 0xFF8AB4F8;
+    private static final int C_ENTER = 0xFF1A8AE6;
     private static final int C_CHIP = 0xFF3A3A3A;
+    private static final int C_PILL = 0xFF424242;
 
     // ---------------------------------------------------------------- layout
     private static final String[][] LETTERS = {
             {"q", "w", "e", "r", "t", "y", "u", "i", "o", "p"},
             {"a", "s", "d", "f", "g", "h", "j", "k", "l"},
             {"SHIFT", "z", "x", "c", "v", "b", "n", "m", "DEL"},
-            {"SYM", "EMOJI", ",", "SPACE", ".", "ENTER"}};
+            {"SYM", "COMMA", "GLOBE", "SPACE", ".", "ENTER"}};
     private static final String[][] LETTER_HINTS = {
             {"1", "2", "3", "4", "5", "6", "7", "8", "9", "0"},
             {"@", "#", "$", "_", "&", "-", "+", "(", ")"},
@@ -86,12 +92,12 @@ public class AiKeyboardService extends InputMethodService {
             {"1", "2", "3", "4", "5", "6", "7", "8", "9", "0"},
             {"@", "#", "Rp", "_", "&", "-", "+", "(", ")", "/"},
             {"SYM2", "*", "\"", "'", ":", ";", "!", "?", "DEL"},
-            {"ABC", "EMOJI", ",", "SPACE", ".", "ENTER"}};
+            {"ABC", "COMMA", "GLOBE", "SPACE", ".", "ENTER"}};
     private static final String[][] SYMBOLS2 = {
             {"~", "`", "|", "•", "√", "π", "÷", "×", "²", "³"},
             {"£", "€", "$", "¢", "^", "°", "=", "{", "}", "\\"},
             {"SYM", "%", "©", "®", "™", "✓", "[", "]", "DEL"},
-            {"ABC", "EMOJI", "<", "SPACE", ">", "ENTER"}};
+            {"ABC", "COMMA", "GLOBE", "SPACE", ".", "ENTER"}};
     private static final String EMOJIS =
             "😀 😁 😂 🤣 😊 😍 🥰 😘 😎 🤩 🥳 😇 🙂 😉 😋 😜 🤪 🤔 🤗 🤭 😐 😑 😶 🙄 😏 😬 😴 😪 😮 😲 "
                     + "🥺 😢 😭 😤 😡 🤬 😱 😨 😰 😓 🤯 😳 🥵 🥶 🤒 🤕 🤢 🤮 🤧 😷 🙏 👍 👎 👌 ✌️ 🤞 🤟 🤙 👏 🙌 "
@@ -109,7 +115,14 @@ public class AiKeyboardService extends InputMethodService {
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private SharedPreferences prefs;
 
-    private LinearLayout root;
+    private FrameLayout frame;          // akar tampilan (transparan saat mode melayang)
+    private LinearLayout root;          // kartu keyboard
+    private LinearLayout sideLeft, sideRight, modePanel;
+    private View dragHandle;
+    private TextView segKetik, segAi;
+    private String kbMode = "normal";   // normal / left / right / float
+    private int navInset = 0;
+    private final int[] tmpLoc = new int[2];
     private FrameLayout body;
     private LinearLayout keysContainer;
     private LinearLayout aiPanel;
@@ -154,16 +167,26 @@ public class AiKeyboardService extends InputMethodService {
 
     @Override
     public View onCreateInputView() {
+        frame = new FrameLayout(this);
+
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(C_BG);
 
+        // pegangan untuk menggeser keyboard melayang
+        dragHandle = buildDragHandle();
+        root.addView(dragHandle);
         root.addView(buildToolbar());
+
+        LinearLayout bodyRow = new LinearLayout(this);
+        bodyRow.setOrientation(LinearLayout.HORIZONTAL);
+        sideLeft = buildSideColumn();
+        sideRight = buildSideColumn();
 
         body = new FrameLayout(this);
         keysContainer = new LinearLayout(this);
         keysContainer.setOrientation(LinearLayout.VERTICAL);
-        keysContainer.setPadding(dp(3), dp(4), dp(3), dp(2));
+        keysContainer.setPadding(dp(3), dp(2), dp(3), dp(2));
         body.addView(keysContainer, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
         aiPanel = buildAiPanel();
@@ -174,24 +197,268 @@ public class AiKeyboardService extends InputMethodService {
         clipPanel.setVisibility(View.GONE);
         body.addView(clipPanel, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
-        root.addView(body);
+        modePanel = buildModePanel();
+        modePanel.setVisibility(View.GONE);
+        body.addView(modePanel, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        bodyRow.addView(sideLeft, new LinearLayout.LayoutParams(dp(52), ViewGroup.LayoutParams.MATCH_PARENT));
+        bodyRow.addView(body, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        bodyRow.addView(sideRight, new LinearLayout.LayoutParams(dp(52), ViewGroup.LayoutParams.MATCH_PARENT));
+        root.addView(bodyRow);
+
+        frame.addView(root, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
 
         // naikkan keyboard di atas garis navigasi / gesture bar
-        final int extra = dp(prefs.getInt("bottom_gap", 14));
-        root.setPadding(0, 0, 0, extra);
-        root.setOnApplyWindowInsetsListener((v, insets) -> {
-            int nav;
+        frame.setOnApplyWindowInsetsListener((v, insets) -> {
             if (Build.VERSION.SDK_INT >= 30) {
-                nav = insets.getInsets(WindowInsets.Type.navigationBars()).bottom;
+                navInset = insets.getInsets(WindowInsets.Type.navigationBars()).bottom;
             } else {
-                nav = insets.getSystemWindowInsetBottom();
+                navInset = insets.getSystemWindowInsetBottom();
             }
-            v.setPadding(0, 0, 0, nav + extra);
+            applyMode();
             return insets;
         });
 
+        kbMode = prefs.getString("kb_mode", "normal");
         renderKeys();
-        return root;
+        applyMode();
+        refreshSegment(false);
+        return frame;
+    }
+
+    @Override
+    public boolean onEvaluateFullscreenMode() {
+        return false;   // jangan pakai layar penuh saat HP miring
+    }
+
+    // ================================================================ mode keyboard
+
+    private int screenW() {
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        return dm.widthPixels;
+    }
+
+    private int screenH() {
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        return dm.heightPixels;
+    }
+
+    /** Terapkan mode: normal / satu tangan kiri / kanan / melayang. */
+    private void applyMode() {
+        if (frame == null) return;
+        int extra = dp(prefs.getInt("bottom_gap", 14));
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) root.getLayoutParams();
+        boolean floating = "float".equals(kbMode);
+        sideLeft.setVisibility("right".equals(kbMode) ? View.VISIBLE : View.GONE);
+        sideRight.setVisibility("left".equals(kbMode) ? View.VISIBLE : View.GONE);
+        dragHandle.setVisibility(floating ? View.VISIBLE : View.GONE);
+
+        if (floating) {
+            if (getWindow() != null && getWindow().getWindow() != null) {
+                getWindow().getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            }
+            frame.setBackgroundColor(Color.TRANSPARENT);
+            frame.setPadding(0, 0, 0, 0);
+            frame.setMinimumHeight((int) (screenH() * 0.72f));
+            int w = (int) (screenW() * prefs.getFloat("float_w", 0.86f));
+            lp.width = w;
+            lp.gravity = Gravity.TOP | Gravity.START;
+            int x = prefs.getInt("float_x", (screenW() - w) / 2);
+            int y = prefs.getInt("float_y", -1);
+            int maxY = (int) (screenH() * 0.72f) - dp(330);
+            if (y < 0 || y > maxY) y = Math.max(0, maxY);
+            lp.leftMargin = Math.max(0, Math.min(x, screenW() - w));
+            lp.topMargin = y;
+            GradientDrawable g = new GradientDrawable();
+            g.setColor(C_BG);
+            g.setCornerRadius(dp(18));
+            root.setBackground(g);
+            root.setElevation(dp(8));
+            root.setClipToOutline(true);
+            root.setPadding(0, 0, 0, dp(8));
+        } else {
+            frame.setBackgroundColor(C_BG);
+            frame.setMinimumHeight(0);
+            frame.setPadding(0, 0, 0, navInset + extra);
+            lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+            lp.gravity = Gravity.BOTTOM;
+            lp.leftMargin = 0;
+            lp.topMargin = 0;
+            root.setBackgroundColor(C_BG);
+            root.setElevation(0);
+            root.setPadding(0, 0, 0, 0);
+        }
+        root.setLayoutParams(lp);
+    }
+
+    private void setMode(String mode) {
+        kbMode = mode;
+        prefs.edit().putString("kb_mode", mode).apply();
+        applyMode();
+        showKeys();
+    }
+
+    @Override
+    public void onComputeInsets(Insets outInsets) {
+        super.onComputeInsets(outInsets);
+        if (!"float".equals(kbMode) || frame == null || root == null) return;
+        // aplikasi di belakang tetap memakai seluruh layar; hanya kartu keyboard yang bisa disentuh
+        View decor = getWindow() != null && getWindow().getWindow() != null
+                ? getWindow().getWindow().getDecorView() : null;
+        int h = decor != null ? decor.getHeight() : screenH();
+        outInsets.contentTopInsets = h;
+        outInsets.visibleTopInsets = h;
+        root.getLocationInWindow(tmpLoc);
+        outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION;
+        outInsets.touchableRegion.set(new Rect(tmpLoc[0], tmpLoc[1],
+                tmpLoc[0] + root.getWidth(), tmpLoc[1] + root.getHeight()));
+    }
+
+    private View buildDragHandle() {
+        FrameLayout h = new FrameLayout(this);
+        View pill = new View(this);
+        pill.setBackground(rounded(0xFF8A8A8A, dp(3)));
+        h.addView(pill, new FrameLayout.LayoutParams(dp(44), dp(5), Gravity.CENTER));
+        h.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(22)));
+        final float[] start = new float[4];
+        h.setOnTouchListener((v, e) -> {
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) root.getLayoutParams();
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    start[0] = e.getRawX();
+                    start[1] = e.getRawY();
+                    start[2] = lp.leftMargin;
+                    start[3] = lp.topMargin;
+                    return true;
+                case MotionEvent.ACTION_MOVE: {
+                    int nx = (int) (start[2] + e.getRawX() - start[0]);
+                    int ny = (int) (start[3] + e.getRawY() - start[1]);
+                    nx = Math.max(0, Math.min(nx, frame.getWidth() - root.getWidth()));
+                    ny = Math.max(0, Math.min(ny, frame.getHeight() - root.getHeight()));
+                    lp.leftMargin = nx;
+                    lp.topMargin = ny;
+                    root.setLayoutParams(lp);
+                    return true;
+                }
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    prefs.edit().putInt("float_x", lp.leftMargin).putInt("float_y", lp.topMargin).apply();
+                    return true;
+            }
+            return false;
+        });
+        return h;
+    }
+
+    /** Kolom samping untuk mode satu tangan: pindah sisi & kembali ke ukuran penuh. */
+    private LinearLayout buildSideColumn() {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setGravity(Gravity.CENTER);
+        c.setVisibility(View.GONE);
+        IconView full = new IconView(this, IconView.FULL, C_TEXT);
+        full.setSizeFrac(0.5f);
+        full.setBackground(keyBg(C_SPECIAL));
+        full.setOnClickListener(v -> {
+            haptic(v);
+            setMode("normal");
+        });
+        LinearLayout.LayoutParams a = new LinearLayout.LayoutParams(dp(44), dp(56));
+        a.setMargins(dp(4), dp(6), dp(4), dp(6));
+        c.addView(full, a);
+        IconView swap = new IconView(this, IconView.ONEHAND, C_TEXT);
+        swap.setSizeFrac(0.5f);
+        swap.setBackground(keyBg(C_SPECIAL));
+        swap.setOnClickListener(v -> {
+            haptic(v);
+            setMode("left".equals(kbMode) ? "right" : "left");
+        });
+        LinearLayout.LayoutParams b = new LinearLayout.LayoutParams(dp(44), dp(56));
+        b.setMargins(dp(4), dp(6), dp(4), dp(6));
+        c.addView(swap, b);
+        return c;
+    }
+
+    /** Panel pilihan mode & ukuran keyboard. */
+    private LinearLayout buildModePanel() {
+        LinearLayout p = new LinearLayout(this);
+        p.setOrientation(LinearLayout.VERTICAL);
+        p.setBackgroundColor(C_BG);
+        p.setPadding(dp(8), dp(6), dp(8), dp(6));
+
+        TextView t1 = new TextView(this);
+        t1.setText("Mode keyboard");
+        t1.setTextColor(C_TEXT);
+        t1.setTypeface(Typeface.DEFAULT_BOLD);
+        t1.setPadding(dp(4), dp(2), 0, dp(4));
+        p.addView(t1);
+        LinearLayout r1 = new LinearLayout(this);
+        r1.setOrientation(LinearLayout.HORIZONTAL);
+        r1.addView(modeButton(IconView.FULL, "Normal", "normal"), weight(1f, 64));
+        r1.addView(modeButton(IconView.ONEHAND, "1 tangan kiri", "left"), weight(1f, 64));
+        r1.addView(modeButton(IconView.ONEHAND, "1 tangan kanan", "right"), weight(1f, 64));
+        r1.addView(modeButton(IconView.FLOAT, "Melayang", "float"), weight(1f, 64));
+        p.addView(r1);
+
+        TextView t2 = new TextView(this);
+        t2.setText("Ukuran tombol");
+        t2.setTextColor(C_TEXT);
+        t2.setTypeface(Typeface.DEFAULT_BOLD);
+        t2.setPadding(dp(4), dp(10), 0, dp(4));
+        p.addView(t2);
+        LinearLayout r2 = new LinearLayout(this);
+        r2.setOrientation(LinearLayout.HORIZONTAL);
+        String[][] sizes = {{"Kecil", "46"}, {"Sedang", "52"}, {"Besar", "58"}};
+        for (String[] sz : sizes) {
+            r2.addView(action(sz[0], v -> {
+                prefs.edit().putInt("key_h", Integer.parseInt(sz[1])).apply();
+                renderKeys();
+                showKeys();
+            }), weight(1f, 44));
+        }
+        p.addView(r2);
+
+        LinearLayout r3 = new LinearLayout(this);
+        r3.setOrientation(LinearLayout.HORIZONTAL);
+        r3.addView(action("Pengaturan", v -> openSettings()), weight(1f, 44));
+        r3.addView(action("Kembali ke keyboard", v -> showKeys()), weight(1.4f, 44));
+        p.addView(r3);
+        return p;
+    }
+
+    private View modeButton(int icon, String label, String mode) {
+        LinearLayout b = new LinearLayout(this);
+        b.setOrientation(LinearLayout.VERTICAL);
+        b.setGravity(Gravity.CENTER);
+        b.setBackground(keyBg(C_SPECIAL));
+        IconView iv = new IconView(this, icon, C_TEXT);
+        iv.setSizeFrac(0.7f);
+        if ("left".equals(mode)) iv.setScaleX(1f);
+        if ("right".equals(mode)) iv.setScaleX(-1f);
+        b.addView(iv, new LinearLayout.LayoutParams(dp(30), dp(28)));
+        TextView t = new TextView(this);
+        t.setText(label);
+        t.setTextColor(C_TEXT);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        t.setGravity(Gravity.CENTER);
+        b.addView(t);
+        b.setOnClickListener(v -> {
+            haptic(v);
+            setMode(mode);
+        });
+        return b;
+    }
+
+    private LinearLayout.LayoutParams weight(float w, int hDp) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(hDp), w);
+        lp.setMargins(dp(3), dp(3), dp(3), dp(3));
+        return lp;
+    }
+
+    private int keyH() {
+        return dp(prefs.getInt("key_h", 52));
     }
 
     @Override
@@ -208,7 +475,10 @@ public class AiKeyboardService extends InputMethodService {
             renderKeys();
             autoCaps();
         }
-        if (root != null) root.requestApplyInsets();
+        if (frame != null) {
+            frame.requestApplyInsets();
+            applyMode();
+        }
         captureClip();
     }
 
@@ -235,53 +505,115 @@ public class AiKeyboardService extends InputMethodService {
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setBackgroundColor(C_TOOLBAR);
-        bar.setPadding(dp(8), dp(4), dp(8), dp(4));
-        bar.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50)));
+        bar.setPadding(dp(10), dp(6), dp(10), dp(6));
+        bar.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)));
 
-        IconView grid = toolbarIcon(IconView.GRID, true);
-        grid.setOnClickListener(v -> {
+        // tombol segmen  [ ✎ Ketik | ✦ AI ]
+        LinearLayout seg = new LinearLayout(this);
+        seg.setOrientation(LinearLayout.HORIZONTAL);
+        seg.setPadding(dp(3), dp(3), dp(3), dp(3));
+        GradientDrawable sb = new GradientDrawable();
+        sb.setColor(C_PILL);
+        sb.setCornerRadius(dp(22));
+        sb.setStroke(dp(1), 0xFF5C5C5C);
+        seg.setBackground(sb);
+        segKetik = segButton("✎  Ketik");
+        segAi = segButton("✦  AI");
+        segKetik.setOnClickListener(v -> {
             haptic(v);
-            toggleAiPanel();
+            showKeys();
         });
-        bar.addView(grid, new LinearLayout.LayoutParams(dp(42), dp(42)));
-
-        IconView clip = toolbarIcon(IconView.CLIP, false);
-        clip.setOnClickListener(v -> {
+        segAi.setOnClickListener(v -> {
             haptic(v);
-            toggleClipPanel();
+            if (aiPanel.getVisibility() == View.VISIBLE) showKeys();
+            else showAiPanel();
         });
-        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(dp(46), dp(42));
-        clp.leftMargin = dp(6);
-        bar.addView(clip, clp);
+        seg.addView(segKetik, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)));
+        seg.addView(segAi, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)));
+        bar.addView(seg, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44)));
 
         voiceText = new TextView(this);
         voiceText.setTextColor(C_BLUE);
-        voiceText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        voiceText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         voiceText.setSingleLine(true);
         voiceText.setEllipsize(TextUtils.TruncateAt.START);
         voiceText.setGravity(Gravity.CENTER);
         voiceText.setPadding(dp(6), 0, dp(6), 0);
         bar.addView(voiceText, new LinearLayout.LayoutParams(0, dp(42), 1f));
 
-        micIcon = toolbarIcon(IconView.MIC, false);
-        micIcon.setOnClickListener(v -> {
+        IconView layoutBtn = toolbarIcon(IconView.ONEHAND, true);
+        layoutBtn.setOnClickListener(v -> {
+            haptic(v);
+            if (modePanel.getVisibility() == View.VISIBLE) showKeys();
+            else showPanel(modePanel);
+        });
+        LinearLayout.LayoutParams lb = new LinearLayout.LayoutParams(dp(42), dp(42));
+        lb.rightMargin = dp(8);
+        bar.addView(layoutBtn, lb);
+
+        IconView clip = toolbarIcon(IconView.CLIP, true);
+        clip.setOnClickListener(v -> {
+            haptic(v);
+            toggleClipPanel();
+        });
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(dp(42), dp(42));
+        clp.rightMargin = dp(8);
+        bar.addView(clip, clp);
+
+        // tombol "Suara" berbentuk pil: ketuk = dikte, tahan = tanya AI
+        LinearLayout voice = new LinearLayout(this);
+        voice.setOrientation(LinearLayout.HORIZONTAL);
+        voice.setGravity(Gravity.CENTER);
+        voice.setPadding(dp(10), 0, dp(14), 0);
+        StateListDrawable vb = new StateListDrawable();
+        GradientDrawable vbn = new GradientDrawable();
+        vbn.setColor(C_PILL);
+        vbn.setCornerRadius(dp(22));
+        vbn.setStroke(dp(1), 0xFF5C5C5C);
+        GradientDrawable vbp = new GradientDrawable();
+        vbp.setColor(0xFF5A5A5A);
+        vbp.setCornerRadius(dp(22));
+        vb.addState(new int[]{android.R.attr.state_pressed}, vbp);
+        vb.addState(new int[]{}, vbn);
+        voice.setBackground(vb);
+        micIcon = new IconView(this, IconView.MIC, 0xFFE3E3E3);
+        micIcon.setSizeFrac(0.6f);
+        voice.addView(micIcon, new LinearLayout.LayoutParams(dp(28), dp(28)));
+        TextView vt = new TextView(this);
+        vt.setText("Suara");
+        vt.setTextColor(C_TEXT);
+        vt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        vt.setPadding(dp(4), 0, 0, 0);
+        voice.addView(vt);
+        voice.setOnClickListener(v -> {
             haptic(v);
             startVoice(false);
         });
-        micIcon.setOnLongClickListener(v -> {
+        voice.setOnLongClickListener(v -> {
             haptic(v);
             startVoice(true);
             return true;
         });
-        bar.addView(micIcon, new LinearLayout.LayoutParams(dp(46), dp(42)));
-
-        IconView spark = toolbarIcon(IconView.SPARKLE, false);
-        spark.setOnClickListener(v -> {
-            haptic(v);
-            askFromTyped();
-        });
-        bar.addView(spark, new LinearLayout.LayoutParams(dp(46), dp(42)));
+        bar.addView(voice, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(42)));
         return bar;
+    }
+
+    private TextView segButton(String label) {
+        TextView t = new TextView(this);
+        t.setText(label);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setGravity(Gravity.CENTER);
+        t.setPadding(dp(14), 0, dp(14), 0);
+        return t;
+    }
+
+    private void refreshSegment(boolean aiOn) {
+        if (segKetik == null) return;
+        segKetik.setBackground(aiOn ? null : rounded(0xFFFFFFFF, dp(18)));
+        segKetik.setTextColor(aiOn ? 0xFFDDDDDD : 0xFF111111);
+        segAi.setBackground(aiOn ? rounded(0xFFFFFFFF, dp(18)) : null);
+        segAi.setTextColor(aiOn ? 0xFF111111 : 0xFFDDDDDD);
     }
 
     private IconView toolbarIcon(int icon, boolean circle) {
@@ -464,21 +796,24 @@ public class AiKeyboardService extends InputMethodService {
 
     private void showPanel(View panel) {
         int h = keysContainer.getHeight();
-        if (h <= 0) h = dp(4 * 66 + 6);
-        for (View p : new View[]{aiPanel, clipPanel}) {
+        if (h <= 0) h = 4 * (keyH() + dp(10)) + dp(4);
+        for (View p : new View[]{aiPanel, clipPanel, modePanel}) {
             ViewGroup.LayoutParams lp = p.getLayoutParams();
             lp.height = h;
             p.setLayoutParams(lp);
             p.setVisibility(p == panel ? View.VISIBLE : View.GONE);
         }
         keysContainer.setVisibility(View.INVISIBLE);
+        refreshSegment(panel == aiPanel);
     }
 
     private void showKeys() {
         if (aiPanel == null) return;
         aiPanel.setVisibility(View.GONE);
         clipPanel.setVisibility(View.GONE);
+        modePanel.setVisibility(View.GONE);
         keysContainer.setVisibility(View.VISIBLE);
+        refreshSegment(false);
     }
 
     private void toggleClipPanel() {
@@ -986,7 +1321,7 @@ public class AiKeyboardService extends InputMethodService {
             String[] row = layout[r];
             LinearLayout line = new LinearLayout(this);
             line.setOrientation(LinearLayout.HORIZONTAL);
-            int h = dp(58);
+            int h = keyH();
             boolean indent = layout == LETTERS && r == 1;
             if (indent) line.addView(new View(this), new LinearLayout.LayoutParams(0, h, 0.5f));
             for (int i = 0; i < row.length; i++) {
@@ -1027,33 +1362,34 @@ public class AiKeyboardService extends InputMethodService {
             grid.addView(row);
         }
         sv.addView(grid);
-        keysContainer.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3 * 58)));
+        keysContainer.addView(sv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 3 * (keyH() + dp(10))));
 
         LinearLayout bottom = new LinearLayout(this);
         bottom.setOrientation(LinearLayout.HORIZONTAL);
         String[] keys = {"ABC", "SPACE", "DEL"};
-        for (String k : keys) bottom.addView(makeKey(k, ""), keyParams(k, dp(58)));
+        for (String k : keys) bottom.addView(makeKey(k, ""), keyParams(k, keyH()));
         keysContainer.addView(bottom);
     }
 
     private LinearLayout.LayoutParams keyParams(String k, int h) {
         float w;
         switch (k) {
-            case "SPACE": w = emojiMode ? 6f : 4.2f; break;
-            case "SHIFT": case "DEL": w = 1.5f; break;
-            case "SYM": case "SYM2": case "ABC": w = 1.5f; break;
-            case "ENTER": w = 1.5f; break;
+            case "SPACE": w = emojiMode ? 6f : 3.9f; break;
+            case "SHIFT": case "DEL": w = 1.4f; break;
+            case "SYM": case "SYM2": case "ABC": w = 1.45f; break;
+            case "ENTER": w = 1.6f; break;
             default: w = 1f;
         }
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, h, w);
-        lp.setMargins(dp(3), dp(4), dp(3), dp(4));
+        lp.setMargins(dp(3), dp(5), dp(3), dp(5));
         return lp;
     }
 
     private View makeKey(final String k, final String hint) {
         boolean special = isSpecial(k);
         FrameLayout key = new FrameLayout(this);
-        key.setBackground(keyBg(special ? C_SPECIAL : C_KEY));
+        int radius = dp(12);
+        key.setBackground(keyBg(special ? C_SPECIAL : C_KEY, radius));
 
         switch (k) {
             case "SHIFT": {
@@ -1064,45 +1400,93 @@ public class AiKeyboardService extends InputMethodService {
             case "DEL":
                 key.addView(new IconView(this, IconView.DEL, C_TEXT), matchParent());
                 break;
-            case "ENTER":
-                key.addView(new IconView(this, IconView.ENTER, C_BLUE), matchParent());
+            case "ENTER": {
+                key.setBackground(keyBg(C_ENTER, keyH() / 2));
+                IconView ic = new IconView(this, IconView.ENTER, C_TEXT);
+                ic.setSizeFrac(0.5f);
+                key.addView(ic, matchParent());
                 break;
-            case "EMOJI":
-                key.addView(new IconView(this, IconView.EMOJI, C_TEXT), matchParent());
+            }
+            case "GLOBE": {
+                IconView ic = new IconView(this, IconView.GLOBE, C_TEXT);
+                ic.setSizeFrac(0.5f);
+                key.addView(ic, matchParent());
                 break;
+            }
+            case "COMMA": {
+                // ☺ kecil di atas, koma di bawah (ketuk = koma, tahan = emoji)
+                IconView em = new IconView(this, IconView.EMOJI, C_TEXT);
+                em.setSizeFrac(0.7f);
+                FrameLayout.LayoutParams el = new FrameLayout.LayoutParams(dp(22), dp(22), Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+                el.topMargin = dp(6);
+                key.addView(em, el);
+                TextView c = new TextView(this);
+                c.setText(",");
+                c.setTextColor(C_TEXT);
+                c.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+                c.setTypeface(Typeface.DEFAULT_BOLD);
+                FrameLayout.LayoutParams cl = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+                cl.bottomMargin = dp(2);
+                key.addView(c, cl);
+                break;
+            }
+            case "SPACE": {
+                key.setBackground(keyBg(C_KEY, radius));
+                IconView sp = new IconView(this, IconView.SPARKLE, C_TEXT);
+                sp.setSizeFrac(0.8f);
+                FrameLayout.LayoutParams sl = new FrameLayout.LayoutParams(dp(18), dp(18), Gravity.TOP | Gravity.START);
+                sl.setMargins(dp(10), dp(6), 0, 0);
+                key.addView(sp, sl);
+                TextView t = new TextView(this);
+                t.setText(prefs.getString("space_label", "Bahasa Indonesia"));
+                t.setTextColor(0xFFE6E6E6);
+                t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                FrameLayout.LayoutParams tl = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.START);
+                tl.setMargins(dp(10), 0, 0, dp(6));
+                key.addView(t, tl);
+                TextView ai = new TextView(this);
+                ai.setText("AI");
+                ai.setTextColor(0xFFE6E6E6);
+                ai.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                FrameLayout.LayoutParams al = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.END);
+                al.setMargins(0, 0, dp(10), dp(6));
+                key.addView(ai, al);
+                break;
+            }
             default: {
                 TextView t = new TextView(this);
                 t.setGravity(Gravity.CENTER);
                 t.setTextColor(C_TEXT);
                 t.setIncludeFontPadding(false);
                 switch (k) {
-                    case "SYM": t.setText("?123"); t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16); break;
-                    case "SYM2": t.setText("=\\<"); t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16); break;
-                    case "ABC": t.setText("ABC"); t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16); break;
-                    case "SPACE":
-                        t.setText("Bahasa Indonesia");
-                        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-                        t.setTextColor(0xFFE6E6E6);
+                    case "SYM":
+                    case "SYM2":
+                    case "ABC":
+                        t.setText(k.equals("SYM") ? "?123" : k.equals("SYM2") ? "=\\<" : "ABC");
+                        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+                        key.setBackground(keyBg(C_SPECIAL, keyH() / 2));
                         break;
                     default:
                         t.setText(k);
-                        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, k.length() > 1 ? 18 : 25);
+                        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, k.length() > 1 ? 20 : 28);
                 }
                 key.addView(t, matchParent());
                 if (!TextUtils.isEmpty(hint)) {
                     TextView h = new TextView(this);
                     h.setText(hint);
                     h.setTextColor(C_HINT);
-                    h.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+                    h.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
                     h.setIncludeFontPadding(false);
                     FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
                             ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END);
-                    lp.setMargins(0, dp(3), dp(5), 0);
+                    lp.setMargins(0, dp(4), dp(6), 0);
                     key.addView(h, lp);
                 }
             }
         }
-        if (k.equals("SPACE")) key.setBackground(keyBg(C_KEY));
 
         attachTouch(key, k, hint);
         return key;
@@ -1111,7 +1495,7 @@ public class AiKeyboardService extends InputMethodService {
     private boolean isSpecial(String k) {
         switch (k) {
             case "SHIFT": case "DEL": case "ENTER": case "SYM": case "SYM2": case "ABC": case "EMOJI": case ",": case ".":
-            case "<": case ">":
+            case "<": case ">": case "COMMA": case "GLOBE":
                 return true;
             default:
                 return false;
@@ -1190,6 +1574,7 @@ public class AiKeyboardService extends InputMethodService {
     private boolean isCharKey(String k) {
         switch (k) {
             case "SHIFT": case "DEL": case "ENTER": case "SYM": case "SYM2": case "ABC": case "EMOJI": case "SPACE":
+            case "COMMA": case "GLOBE":
                 return false;
             default:
                 return true;
@@ -1222,7 +1607,12 @@ public class AiKeyboardService extends InputMethodService {
             commit("\n");
             return;
         }
-        if (k.equals("EMOJI") || k.equals("SYM") || k.equals("ABC")) {
+        if (k.equals("COMMA")) {
+            emojiMode = true;
+            renderKeys();
+            return;
+        }
+        if (k.equals("EMOJI") || k.equals("SYM") || k.equals("ABC") || k.equals("GLOBE")) {
             showPicker();
         }
     }
@@ -1238,6 +1628,14 @@ public class AiKeyboardService extends InputMethodService {
             case "SYM2": emojiMode = false; layout = SYMBOLS2; renderKeys(); return;
             case "ABC": emojiMode = false; layout = LETTERS; renderKeys(); autoCapsLocal(); return;
             case "EMOJI": emojiMode = true; renderKeys(); return;
+            case "COMMA": typeChar(","); return;
+            case "GLOBE":
+                if (Build.VERSION.SDK_INT >= 28) {
+                    if (!switchToNextInputMethod(false)) showPicker();
+                } else {
+                    showPicker();
+                }
+                return;
             case "SPACE": {
                 if (ic == null) return;
                 // spasi dua kali = titik (dicek dari catatan lokal, tanpa bertanya ke aplikasi)
@@ -1366,8 +1764,9 @@ public class AiKeyboardService extends InputMethodService {
             }
         }
         if (shiftIcon != null) {
-            shiftIcon.setIcon(shiftState == SHIFT_LOCK ? IconView.SHIFT_LOCK : IconView.SHIFT);
-            shiftIcon.setColor(shiftState == SHIFT_OFF ? C_TEXT : C_BLUE);
+            shiftIcon.setIcon(shiftState == SHIFT_LOCK ? IconView.SHIFT_LOCK
+                    : shiftState == SHIFT_ONCE ? IconView.SHIFT_ON : IconView.SHIFT);
+            shiftIcon.setColor(C_TEXT);
         }
     }
 
@@ -1425,9 +1824,13 @@ public class AiKeyboardService extends InputMethodService {
     }
 
     private StateListDrawable keyBg(int color) {
+        return keyBg(color, dp(10));
+    }
+
+    private StateListDrawable keyBg(int color, int radius) {
         StateListDrawable s = new StateListDrawable();
-        s.addState(new int[]{android.R.attr.state_pressed}, rounded(C_KEY_PRESSED, dp(8)));
-        s.addState(new int[]{}, rounded(color, dp(8)));
+        s.addState(new int[]{android.R.attr.state_pressed}, rounded(color == C_ENTER ? 0xFF4AA3F0 : C_KEY_PRESSED, radius));
+        s.addState(new int[]{}, rounded(color, radius));
         return s;
     }
 

@@ -11,7 +11,7 @@ import android.view.View;
 public class IconView extends View {
 
     public static final int GRID = 1, SPARKLE = 2, CLIP = 3, ENTER = 4, SHIFT = 5, SHIFT_LOCK = 6,
-            DEL = 7, EMOJI = 8, KEYBOARD = 9, GEAR = 10, STOP = 11, MIC = 12, TRASH = 13;
+            DEL = 7, EMOJI = 8, KEYBOARD = 9, GEAR = 10, STOP = 11, MIC = 12, TRASH = 13, PENCIL = 14, GLOBE = 15, ONEHAND = 16, FLOAT = 17, SHIFT_ON = 18, FULL = 19;
 
     private int icon;
     private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -91,6 +91,7 @@ public class IconView extends View {
                 break;
             }
             case SHIFT:
+            case SHIFT_ON:
             case SHIFT_LOCK: {
                 path.moveTo(cx, t);
                 path.lineTo(r, cy);
@@ -100,10 +101,11 @@ public class IconView extends View {
                 path.lineTo(cx - s * 0.22f, cy);
                 path.lineTo(l, cy);
                 path.close();
-                if (icon == SHIFT_LOCK) {
-                    p.setStyle(Paint.Style.FILL);
+                if (icon == SHIFT_LOCK || icon == SHIFT_ON) {
+                    p.setStyle(Paint.Style.FILL_AND_STROKE);
                     c.drawPath(path, p);
-                    c.drawLine(cx - s * 0.22f, b, cx + s * 0.22f, b, p);
+                    p.setStyle(Paint.Style.STROKE);
+                    if (icon == SHIFT_LOCK) c.drawLine(cx - s * 0.22f, b, cx + s * 0.22f, b, p);
                 } else {
                     c.drawPath(path, p);
                 }
@@ -168,6 +170,44 @@ public class IconView extends View {
                 path.lineTo(r - s * 0.2f, b);
                 path.lineTo(r - s * 0.12f, t + s * 0.15f);
                 c.drawPath(path, p);
+                break;
+            }
+            case PENCIL: {
+                p.setStyle(Paint.Style.FILL_AND_STROKE);
+                path.moveTo(r - s * 0.2f, t);
+                path.lineTo(r, t + s * 0.2f);
+                path.lineTo(l + s * 0.25f, b - s * 0.05f);
+                path.lineTo(l, b);
+                path.lineTo(l + s * 0.05f, b - s * 0.25f);
+                path.close();
+                c.drawPath(path, p);
+                break;
+            }
+            case GLOBE: {
+                c.drawCircle(cx, cy, s / 2f, p);
+                c.drawLine(l, cy, r, cy, p);
+                c.drawOval(new RectF(cx - s * 0.2f, t, cx + s * 0.2f, b), p);
+                c.drawLine(l + s * 0.12f, cy - s * 0.25f, r - s * 0.12f, cy - s * 0.25f, p);
+                c.drawLine(l + s * 0.12f, cy + s * 0.25f, r - s * 0.12f, cy + s * 0.25f, p);
+                break;
+            }
+            case ONEHAND: {
+                float rr = s * 0.08f;
+                c.drawRoundRect(new RectF(l, t + s * 0.15f, r, b - s * 0.15f), rr, rr, p);
+                p.setStyle(Paint.Style.FILL);
+                c.drawRoundRect(new RectF(l, t + s * 0.15f, cx, b - s * 0.15f), rr, rr, p);
+                break;
+            }
+            case FLOAT: {
+                float rr = s * 0.08f;
+                c.drawRoundRect(new RectF(l, t + s * 0.3f, r, b), rr, rr, p);
+                c.drawLine(cx - s * 0.2f, t + s * 0.08f, cx + s * 0.2f, t + s * 0.08f, p);
+                break;
+            }
+            case FULL: {
+                float rr = s * 0.08f;
+                c.drawRoundRect(new RectF(l - s * 0.1f, t + s * 0.15f, r + s * 0.1f, b - s * 0.15f), rr, rr, p);
+                c.drawLine(l + s * 0.15f, cy, r - s * 0.15f, cy, p);
                 break;
             }
             case STOP: {

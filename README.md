@@ -13,5 +13,8 @@ Keyboard Android dengan **Asisten AI di dalam keyboard**. Ketik pertanyaan atau 
 - Mode khusus belajar: Tugas, Matematika (langkah demi langkah), Perbaiki, Terjemah, Ringkas, Balas. AI tidak dipakai untuk membuat kode atau gambar.
 - **AI di HP (offline)** memakai llama.cpp: model diunduh langsung dari aplikasi (Qwen2.5 0.5B / 1.5B / 3B, Gemma 3 1B), tanpa Termux.
 
+- Tampilan baru: tombol [✎ Ketik | ✦ AI], pil Suara, tombol bulat ?123 & Enter, koma+emoji, tombol 🌐.
+- **Mode satu tangan** (kiri/kanan) dan **mode melayang** (keyboard bisa digeser), plus pilihan ukuran tombol Kecil/Sedang/Besar.
+
 ## Build
 GitHub Actions otomatis membangun APK (arm64) setiap ada perubahan, lalu menerbitkannya di halaman **Releases**.
