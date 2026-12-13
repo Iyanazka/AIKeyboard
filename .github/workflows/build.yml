@@ -47,7 +47,14 @@ jobs:
           keytool -list -keystore "$RUNNER_TEMP/cnli.jks" -storepass cnli-keyboard | grep -i fingerprint
 
       - name: Build APK
-        run: gradle assembleRelease --no-daemon --stacktrace
+        run: |
+          # coba sampai 3x kalau server unduhan sedang sibuk (misalnya error 429)
+          for i in 1 2 3; do
+            gradle assembleRelease --no-daemon --stacktrace && exit 0
+            echo "Build gagal (percobaan $i), coba lagi sebentar lagi..."
+            sleep $((i * 45))
+          done
+          exit 1
 
       - name: Rename APK
         run: cp app/build/outputs/apk/release/*.apk CNLI-Keyboard.apk
