@@ -34,6 +34,18 @@ jobs:
           git fetch -q --depth 1 origin ${{ env.LLAMA_CPP_SHA }}
           git checkout -q FETCH_HEAD
 
+      - name: Siapkan kunci tanda tangan tetap
+        env:
+          KS: ${{ secrets.CNLI_KEYSTORE_B64 }}
+        run: |
+          if [ -z "$KS" ]; then
+            echo "::error::Secret CNLI_KEYSTORE_B64 belum diisi. Tanpa kunci tetap, APK tidak bisa meng-update versi lama."
+            exit 1
+          fi
+          echo "$KS" | tr -d ' \n\r' | base64 -d > "$RUNNER_TEMP/cnli.jks"
+          echo "CNLI_KEYSTORE_FILE=$RUNNER_TEMP/cnli.jks" >> "$GITHUB_ENV"
+          keytool -list -keystore "$RUNNER_TEMP/cnli.jks" -storepass cnli-keyboard | grep -i fingerprint
+
       - name: Build APK
         run: gradle assembleRelease --no-daemon --stacktrace
 
@@ -49,7 +61,7 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v3.2-build-${{ github.run_number }}
-          name: CNLI Keyboard v3.2 (build ${{ github.run_number }})
+          tag_name: v3.3-build-${{ github.run_number }}
+          name: CNLI Keyboard v3.3 (build ${{ github.run_number }})
           body: "Unduh CNLI-Keyboard.apk di bawah, lalu instal di HP Android (64-bit)."
           files: CNLI-Keyboard.apk

@@ -199,6 +199,18 @@ public final class Dictionary {
         return new Result(typed, out, ac == null ? null : applyCase(typed, ac), known);
     }
 
+    /** Saran saat belum mengetik: kata yang paling sering dipakai. */
+    public Result defaults(boolean capitalize) {
+        List<String> out = new ArrayList<>(3);
+        for (String w : byRank) {
+            if (out.size() >= 3) break;
+            if (w.length() < 2 || w.contains("'")) continue;
+            out.add(capitalize ? w.substring(0, 1).toUpperCase(locale) + w.substring(1) : w);
+        }
+        // tengah = paling sering
+        return new Result("", out, null, true);
+    }
+
     /** Kata yang diawali prefix, urut dari yang paling sering. */
     private List<String> completions(String prefix, int max) {
         List<String> res = new ArrayList<>();

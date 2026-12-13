@@ -144,6 +144,9 @@ public class AiKeyboardService extends InputMethodService {
     private Dictionary.Result lastResult;
     private String undoOriginal = null, undoCorrected = null, undoSep = null;   // untuk membatalkan autocorrect
     private boolean suggestAllowed = true;
+    private boolean autocorrectAllowed = true;
+    private boolean toolsMode = false;
+    private View backToSuggest;          // true = bar atas menampilkan ikon alat, bukan saran
     private LinearLayout clipPanel, clipList;
     private IconView micIcon;
     private TextView voiceText;
@@ -187,6 +190,15 @@ public class AiKeyboardService extends InputMethodService {
         root.addView(dragHandle);
         FrameLayout top = new FrameLayout(this);
         toolbarIcons = buildToolbar();
+        backToSuggest = toolbarIcon(IconView.GRID, true);
+        backToSuggest.setOnClickListener(v -> {
+            haptic(v);
+            toolsMode = false;
+            refreshTopBar();
+        });
+        LinearLayout.LayoutParams bl = new LinearLayout.LayoutParams(dp(40), dp(40));
+        bl.rightMargin = dp(4);
+        ((LinearLayout) toolbarIcons).addView(backToSuggest, 0, bl);
         top.addView(toolbarIcons);
         suggestBar = buildSuggestBar();
         suggestBar.setVisibility(View.GONE);
@@ -537,12 +549,14 @@ public class AiKeyboardService extends InputMethodService {
         boolean noSug = (info.inputType & EditorInfo.TYPE_TEXT_FLAG_NO_SUGGESTIONS) != 0;
         boolean special = cls == EditorInfo.TYPE_CLASS_TEXT && (var == EditorInfo.TYPE_TEXT_VARIATION_URI
                 || var == EditorInfo.TYPE_TEXT_VARIATION_EMAIL_ADDRESS || var == EditorInfo.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS);
-        suggestAllowed = cls == EditorInfo.TYPE_CLASS_TEXT && !password && !noSug && !special;
+        suggestAllowed = cls == EditorInfo.TYPE_CLASS_TEXT && !password && !special;
+        autocorrectAllowed = suggestAllowed && !noSug;
+        toolsMode = false;
         word.setLength(0);
         undoOriginal = null;
         lastResult = null;
-        showSuggestBar(false);
         preloadDictionary();
+        updateSuggestions();
         if (keysContainer != null) {
             showKeys();
             renderKeys();
@@ -580,6 +594,22 @@ public class AiKeyboardService extends InputMethodService {
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setBackgroundColor(C_TOOLBAR);
+        bar.setPadding(dp(6), 0, dp(6), 0);
+        // tombol kecil di kiri: tampilkan alat (mode, papan klip, suara)
+        IconView tools = toolbarIcon(IconView.GRID, true);
+        tools.setOnClickListener(v -> {
+            haptic(v);
+            toolsMode = true;
+            refreshTopBar();
+        });
+        tools.setOnLongClickListener(v -> {     // shortcut tersembunyi: tahan = panel AI
+            haptic(v);
+            showAiPanel();
+            return true;
+        });
+        LinearLayout.LayoutParams tl = new LinearLayout.LayoutParams(dp(40), dp(40));
+        tl.rightMargin = dp(4);
+        bar.addView(tools, tl);
         int[] order = {1, 0, 2};   // kiri, tengah, kanan  (indeks saran)
         for (int i = 0; i < 3; i++) {
             if (i > 0) {
@@ -610,7 +640,7 @@ public class AiKeyboardService extends InputMethodService {
     }
 
     private boolean autocorrectOn() {
-        return suggestAllowed && prefs.getBoolean("autocorrect_on", true);
+        return autocorrectAllowed && prefs.getBoolean("autocorrect_on", true);
     }
 
     private String lang() {
@@ -620,18 +650,26 @@ public class AiKeyboardService extends InputMethodService {
     /** Hitung saran untuk kata saat ini di thread terpisah (tidak menghambat ketikan). */
     private void updateSuggestions() {
         if (suggestBar == null) return;
-        if (!suggestOn() || word.length() == 0) {
-            showSuggestBar(false);
+        if (!suggestOn()) {
             lastResult = null;
+            refreshTopBar();
             return;
         }
         final String w = word.toString();
         final int seq = ++suggestSeq;
         final String lang = lang();
+        final boolean cap = shiftState != SHIFT_OFF;
+        Dictionary ready = Dictionary.peek(lang);
+        if (w.isEmpty() && ready != null) {
+            // belum mengetik: tampilkan kata yang paling sering dipakai (seperti Gboard)
+            lastResult = ready.defaults(cap);
+            renderSuggestions(lastResult);
+            return;
+        }
         suggestWorker.execute(() -> {
             if (seq != suggestSeq) return;
             Dictionary d = Dictionary.get(getApplicationContext(), lang);
-            final Dictionary.Result r = d.suggest(w);
+            final Dictionary.Result r = w.isEmpty() ? d.defaults(cap) : d.suggest(w);
             main.post(() -> {
                 if (seq != suggestSeq || !w.contentEquals(word)) return;
                 lastResult = r;
@@ -648,21 +686,28 @@ public class AiKeyboardService extends InputMethodService {
             suggestViews[i].setTypeface(bold ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
             suggestViews[i].setTextColor(bold ? 0xFFFFFFFF : 0xFFDDDDDD);
         }
-        showSuggestBar(!r.suggestions.isEmpty());
+        refreshTopBar();
+    }
+
+    /** Bar atas: saran kata (bawaan) atau ikon alat. */
+    private void refreshTopBar() {
+        if (suggestBar == null || toolbarIcons == null) return;
+        boolean showSug = suggestOn() && !toolsMode && !listening;
+        suggestBar.setVisibility(showSug ? View.VISIBLE : View.GONE);
+        toolbarIcons.setVisibility(showSug ? View.INVISIBLE : View.VISIBLE);
+        if (backToSuggest != null) backToSuggest.setVisibility(suggestOn() && !listening ? View.VISIBLE : View.GONE);
     }
 
     private void showSuggestBar(boolean show) {
-        if (suggestBar == null) return;
-        if (listening) show = false;
-        suggestBar.setVisibility(show ? View.VISIBLE : View.GONE);
-        toolbarIcons.setVisibility(show ? View.INVISIBLE : View.VISIBLE);
+        refreshTopBar();
     }
 
     /** Ketuk saran: ganti kata yang sedang diketik. */
     private void pickSuggestion(int slot) {
         Dictionary.Result r = lastResult;
-        if (r == null || slot >= r.suggestions.size() || word.length() == 0) return;
+        if (r == null || slot >= r.suggestions.size()) return;
         String pick = r.suggestions.get(slot);
+        if (pick.isEmpty()) return;
         boolean original = pick.startsWith("\"") && pick.endsWith("\"") && pick.length() >= 2;
         if (original) {
             pick = pick.substring(1, pick.length() - 1);
@@ -690,7 +735,7 @@ public class AiKeyboardService extends InputMethodService {
         word.setLength(0);
         suggestSeq++;
         lastResult = null;
-        showSuggestBar(false);
+        updateSuggestions();
     }
 
     /** Dipanggil sebelum mengetik pemisah (spasi, titik, koma, enter): koreksi kata kalau perlu. */
@@ -1211,6 +1256,7 @@ public class AiKeyboardService extends InputMethodService {
         try {
             recognizer.startListening(i);
             listening = true;
+            refreshTopBar();
             micIcon.setColor(C_BLUE);
             voiceText.setText(ask ? "🎤 Ucapkan pertanyaan…" : "🎤 Bicara sekarang…");
         } catch (Exception e) {
@@ -1232,6 +1278,7 @@ public class AiKeyboardService extends InputMethodService {
     }
 
     private void endVoiceUi() {
+        main.post(this::refreshTopBar);
         listening = false;
         if (micIcon != null) micIcon.setColor(0xFFE3E3E3);
         if (voiceText != null) voiceText.setText("");
@@ -1874,6 +1921,7 @@ public class AiKeyboardService extends InputMethodService {
         commit(out);
         if (wordChar) {
             word.append(out);
+            toolsMode = false;
             updateSuggestions();
         }
         if (shiftState == SHIFT_ONCE && layout == LETTERS) {
@@ -2054,6 +2102,7 @@ public class AiKeyboardService extends InputMethodService {
 
     private void updateShift() {
         if (kbView != null) kbView.setShiftState(shiftState == SHIFT_LOCK ? 2 : shiftState == SHIFT_ONCE ? 1 : 0);
+        if (word.length() == 0 && suggestBar != null) updateSuggestions();   // huruf besar/kecil saran awal
         if (shiftIcon != null) {
             shiftIcon.setIcon(shiftState == SHIFT_LOCK ? IconView.SHIFT_LOCK
                     : shiftState == SHIFT_ONCE ? IconView.SHIFT_ON : IconView.SHIFT);
