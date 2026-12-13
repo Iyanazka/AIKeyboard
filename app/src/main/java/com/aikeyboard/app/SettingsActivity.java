@@ -18,9 +18,9 @@ import android.view.ViewGroup;
 import android.view.inputmethod.InputMethodInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
-import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -30,25 +30,33 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-/** Halaman pengaturan: aktifkan keyboard, isi API key, model, dan urutan cadangan AI. */
+/** Pengaturan: aktivasi keyboard, pilihan AI, API key, dan AI di HP (unduh model). */
 public class SettingsActivity extends Activity {
 
-    private static final int C_BG = 0xFF15161E;
-    private static final int C_CARD = 0xFF1F2130;
-    private static final int C_TEXT = 0xFFEDEDF4;
-    private static final int C_SUB = 0xFF9EA1B5;
-    private static final int C_ACCENT = 0xFF7C9CFF;
+    private static final int C_BG = 0xFF161616;
+    private static final int C_CARD = 0xFF242424;
+    private static final int C_TEXT = 0xFFEDEDED;
+    private static final int C_SUB = 0xFFA8A8A8;
+    private static final int C_BLUE = 0xFF8AB4F8;
 
     private SharedPreferences prefs;
-    private final Map<String, CheckBox> enabled = new HashMap<>();
     private final Map<String, EditText> keys = new HashMap<>();
     private final Map<String, EditText> models = new HashMap<>();
-    private EditText localUrl;
-    private EditText order;
-    private TextView status;
-    private TextView testOut;
+    private final Map<String, TextView> modelStatus = new HashMap<>();
+    private final Map<String, ProgressBar> modelProgress = new HashMap<>();
+    private final Map<String, LinearLayout> modelButtons = new HashMap<>();
+    private LinearLayout choiceRow;
+    private EditText order, gap;
+    private TextView status, testOut;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final Runnable poll = new Runnable() {
+        @Override
+        public void run() {
+            refreshModels();
+            main.postDelayed(this, 1000);
+        }
+    };
 
     @Override
     protected void onCreate(Bundle b) {
@@ -59,55 +67,70 @@ public class SettingsActivity extends Activity {
         sv.setBackgroundColor(C_BG);
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(dp(16), dp(24), dp(16), dp(32));
+        col.setPadding(dp(16), dp(28), dp(16), dp(40));
         sv.addView(col);
 
         TextView title = text("AI Keyboard", 26, C_TEXT);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         col.addView(title);
-        col.addView(text("Keyboard dengan asisten AI. Ketik atau salin teks, lalu tekan ✨ / 📋 di atas keyboard — "
-                + "jawaban muncul langsung di keyboard.", 14, C_SUB));
+        col.addView(text("Asisten belajar di keyboard: tugas sekolah, PR, matematika, dan tulisan.", 14, C_SUB));
 
-        // ---- langkah aktivasi
+        // ---- 1. aktivasi
         LinearLayout setup = card(col, "1. Aktifkan keyboard");
         status = text("", 14, C_TEXT);
         setup.addView(status);
-        setup.addView(button("Buka pengaturan keyboard (aktifkan AI Keyboard)", v ->
+        setup.addView(button("Buka pengaturan keyboard", v ->
                 startActivity(new Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))));
         setup.addView(button("Pilih AI Keyboard sebagai keyboard utama", v -> {
             InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
             if (imm != null) imm.showInputMethodPicker();
         }));
-        setup.addView(text("Saat Android memberi peringatan bahwa keyboard bisa membaca teks yang diketik, "
-                + "itu peringatan standar untuk semua keyboard pihak ketiga. Teks hanya dikirim ke AI "
-                + "saat Anda menekan tombol ✨ atau 📋.", 12, C_SUB));
 
-        // ---- penyedia
-        LinearLayout prov = card(col, "2. API key (isi minimal satu)");
-        prov.addView(text("Gratis: Gemini (aistudio.google.com/apikey) dan Groq (console.groq.com/keys). "
-                + "Berbayar: Claude (console.anthropic.com) dan ChatGPT (platform.openai.com). "
-                + "Model boleh dikosongkan untuk memakai bawaan.", 12, C_SUB));
-        for (String id : AiRouter.ALL_IDS) {
-            if (id.equals("local")) continue;
-            addProvider(prov, id);
+        // ---- cara pakai
+        LinearLayout how = card(col, "Cara memakai AI");
+        how.addView(text("• Ketik soal, lalu tekan ✦ di kanan atas keyboard (atau TAHAN tombol spasi).\n"
+                + "• Salin (copy) soal dari mana saja, lalu tekan ikon papan klip di kanan atas.\n"
+                + "• Tekan ⊞ di kiri atas untuk memilih AI dan mode (Tugas, Matematika, Perbaiki, Terjemah, Ringkas, Balas).\n"
+                + "• Tahan huruf untuk mengetik angka/simbol kecil di pojoknya.", 13, C_TEXT));
+
+        // ---- 2. pilihan AI
+        LinearLayout ch = card(col, "2. Pilihan AI");
+        ch.addView(text("Otomatis = pakai AI tercepat yang tersedia; kalau limit habis langsung pindah ke berikutnya.", 12, C_SUB));
+        choiceRow = new LinearLayout(this);
+        choiceRow.setOrientation(LinearLayout.VERTICAL);
+        ch.addView(choiceRow);
+        String[] choices = {"auto", "groq", "gemini", "openai", "claude", "device"};
+        for (String id : choices) {
+            Button bt = button(AiRouter.displayName(id), v -> {
+                prefs.edit().putString("choice", id).apply();
+                refreshChoice();
+            });
+            bt.setTag(id);
+            choiceRow.addView(bt);
         }
+        order = input("Urutan otomatis", prefs.getString("order", AiRouter.DEFAULT_ORDER), false);
+        ch.addView(text("Urutan otomatis (nama: groq, gemini, openai, claude, device):", 12, C_SUB));
+        ch.addView(order);
 
-        LinearLayout local = card(col, "3. AI lokal (opsional)");
-        local.addView(text("Untuk model yang diunduh dan dijalankan sendiri dengan server yang kompatibel OpenAI: "
-                + "Ollama di Termux (http://127.0.0.1:11434/v1), llama.cpp server, atau LM Studio di PC "
-                + "satu Wi-Fi (http://IP-PC:1234/v1). API key biasanya dikosongkan.", 12, C_SUB));
-        addProvider(local, "local");
-        localUrl = input("Alamat server", prefs.getString("url_local", AiRouter.DEFAULT_LOCAL_URL), false);
-        local.addView(localUrl);
+        // ---- 3. API key
+        LinearLayout prov = card(col, "3. AI online (API key)");
+        prov.addView(text("Gratis: Groq (console.groq.com/keys, paling cepat) dan Gemini (aistudio.google.com/apikey). "
+                + "Berbayar: ChatGPT (platform.openai.com) dan Claude (console.anthropic.com). "
+                + "Kolom model boleh dikosongkan.", 12, C_SUB));
+        for (String id : AiRouter.CLOUD_IDS) addProvider(prov, id);
 
-        // ---- urutan
-        LinearLayout ord = card(col, "4. Urutan cadangan otomatis");
-        ord.addView(text("AI dicoba dari kiri ke kanan. Kalau satu kena limit / kuota habis / error, otomatis "
-                + "pindah ke berikutnya, dan yang kena limit diistirahatkan sementara (rate limit ±1 menit, "
-                + "kuota harian ±30 menit, atau sesuai waktu dari server).", 12, C_SUB));
-        order = input("Urutan", prefs.getString("order", AiRouter.DEFAULT_ORDER), false);
-        ord.addView(order);
-        ord.addView(text("Nama yang dipakai: gemini, groq, claude, openai, local", 12, C_SUB));
+        // ---- 4. AI di HP
+        LinearLayout loc = card(col, "4. AI di HP (offline)");
+        loc.addView(text("Unduh satu model, lalu AI bisa dipakai tanpa internet dan tanpa Termux. "
+                + "Unduh pakai Wi-Fi. Model kecil = lebih cepat; model besar = lebih pintar.", 12, C_SUB));
+        for (LocalAi.Model m : LocalAi.MODELS) addModel(loc, m);
+
+        // ---- 5. tampilan
+        LinearLayout look = card(col, "5. Tampilan");
+        look.addView(text("Jarak keyboard dari bawah layar (dp). Naikkan kalau keyboard terlalu mepet bawah.", 12, C_SUB));
+        gap = input("Jarak bawah", String.valueOf(prefs.getInt("bottom_gap", 14)), false);
+        gap.setInputType(InputType.TYPE_CLASS_NUMBER);
+        look.addView(gap);
 
         // ---- tombol
         col.addView(button("💾 Simpan", v -> {
@@ -123,21 +146,23 @@ public class SettingsActivity extends Activity {
             Toast.makeText(this, "Status limit direset", Toast.LENGTH_SHORT).show();
         }));
         testOut = text("", 13, C_TEXT);
-        testOut.setPadding(0, dp(8), 0, 0);
         col.addView(testOut);
 
         setContentView(sv);
+        refreshChoice();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         refreshStatus();
+        main.post(poll);
     }
 
     @Override
     protected void onPause() {
         super.onPause();
+        main.removeCallbacks(poll);
         save();
     }
 
@@ -147,40 +172,153 @@ public class SettingsActivity extends Activity {
         super.onDestroy();
     }
 
-    private void addProvider(LinearLayout parent, String id) {
-        CheckBox cb = new CheckBox(this);
-        cb.setText(AiRouter.displayName(id));
-        cb.setTextColor(C_TEXT);
-        cb.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-        cb.setChecked(AiRouter.isEnabled(prefs, id));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(10);
-        parent.addView(cb, lp);
-        enabled.put(id, cb);
+    // ---------------------------------------------------------------- provider
 
-        EditText k = input("API key " + AiRouter.displayName(id) + (id.equals("local") ? " (opsional)" : ""),
-                prefs.getString("key_" + id, ""), true);
+    private void addProvider(LinearLayout parent, String id) {
+        TextView h = text(AiRouter.displayName(id), 16, C_TEXT);
+        h.setTypeface(Typeface.DEFAULT_BOLD);
+        h.setPadding(0, dp(12), 0, 0);
+        parent.addView(h);
+        EditText k = input("API key " + AiRouter.displayName(id), prefs.getString("key_" + id, ""), true);
         parent.addView(k);
         keys.put(id, k);
-
-        EditText m = input("Model (bawaan: " + AiRouter.defaultModel(id) + ")",
-                prefs.getString("model_" + id, ""), false);
+        EditText m = input("Model (bawaan: " + AiRouter.defaultModel(id) + ")", prefs.getString("model_" + id, ""), false);
         parent.addView(m);
         models.put(id, m);
     }
 
+    // ---------------------------------------------------------------- model lokal
+
+    private void addModel(LinearLayout parent, LocalAi.Model m) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(0, dp(12), 0, dp(4));
+        TextView name = text(m.name + "  ·  " + m.sizeText(), 15, C_TEXT);
+        name.setTypeface(Typeface.DEFAULT_BOLD);
+        box.addView(name);
+        box.addView(text(m.desc, 12, C_SUB));
+        TextView st = text("", 12, C_BLUE);
+        box.addView(st);
+        ProgressBar pb = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        pb.setMax(100);
+        pb.setVisibility(View.GONE);
+        box.addView(pb);
+        LinearLayout btns = new LinearLayout(this);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
+        box.addView(btns);
+        parent.addView(box);
+        modelStatus.put(m.id, st);
+        modelProgress.put(m.id, pb);
+        modelButtons.put(m.id, btns);
+    }
+
+    private String lastModelState = "";
+
+    private void refreshModels() {
+        StringBuilder state = new StringBuilder();
+        LocalAi.Model active = LocalAi.activeModel(this);
+        for (LocalAi.Model m : LocalAi.MODELS) {
+            int[] prog = LocalAi.downloadProgress(this, m);
+            boolean done = LocalAi.isDownloaded(this, m);
+            boolean isActive = active != null && active.id.equals(m.id);
+            TextView st = modelStatus.get(m.id);
+            ProgressBar pb = modelProgress.get(m.id);
+            String key;
+            if (prog != null && prog[0] >= 0) {
+                st.setText("Mengunduh… " + prog[0] + "%");
+                pb.setVisibility(View.VISIBLE);
+                pb.setProgress(prog[0]);
+                key = "dl";
+            } else if (prog != null) {
+                st.setText("Unduhan gagal. Coba lagi (pastikan internet stabil).");
+                pb.setVisibility(View.GONE);
+                key = "fail";
+            } else if (done) {
+                st.setText(isActive ? "✓ Terpasang · sedang dipakai" : "✓ Terpasang");
+                pb.setVisibility(View.GONE);
+                key = isActive ? "active" : "done";
+            } else {
+                st.setText("Belum diunduh");
+                pb.setVisibility(View.GONE);
+                key = "none";
+            }
+            state.append(m.id).append('=').append(key).append(';');
+        }
+        // tombol hanya dibangun ulang kalau status berubah (supaya bisa ditekan)
+        if (!state.toString().equals(lastModelState)) {
+            lastModelState = state.toString();
+            for (LocalAi.Model m : LocalAi.MODELS) buildModelButtons(m);
+        }
+    }
+
+    private void buildModelButtons(LocalAi.Model m) {
+        LinearLayout btns = modelButtons.get(m.id);
+        btns.removeAllViews();
+        int[] prog = LocalAi.downloadProgress(this, m);
+        boolean done = LocalAi.isDownloaded(this, m);
+        LocalAi.Model active = LocalAi.activeModel(this);
+        if (prog != null && prog[0] >= 0) {
+            btns.addView(smallButton("Batal", v -> {
+                LocalAi.cancelDownload(this, m);
+                lastModelState = "";
+            }));
+        } else if (done) {
+            if (active == null || !active.id.equals(m.id)) {
+                btns.addView(smallButton("Pakai", v -> {
+                    LocalAi.setActive(this, m.id);
+                    lastModelState = "";
+                }));
+            }
+            btns.addView(smallButton("Tes", v -> {
+                LocalAi.setActive(this, m.id);
+                testOut.setText("⏳ Memuat model dan menguji… (pertama kali bisa 5–20 detik)");
+                worker.execute(() -> {
+                    String r = new AiRouter(this).test("device");
+                    main.post(() -> testOut.setText(r));
+                });
+                lastModelState = "";
+            }));
+            btns.addView(smallButton("Hapus", v -> {
+                LocalAi.deleteModel(this, m);
+                lastModelState = "";
+            }));
+        } else {
+            btns.addView(smallButton("Unduh (" + m.sizeText() + ")", v -> {
+                LocalAi.startDownload(this, m);
+                if (LocalAi.activeId(this).isEmpty()) LocalAi.setActive(this, m.id);
+                Toast.makeText(this, "Mengunduh " + m.name + "…", Toast.LENGTH_SHORT).show();
+                lastModelState = "";
+            }));
+        }
+    }
+
+    // ---------------------------------------------------------------- simpan & tes
+
+    private void refreshChoice() {
+        String choice = AiRouter.choice(prefs);
+        for (int i = 0; i < choiceRow.getChildCount(); i++) {
+            Button bt = (Button) choiceRow.getChildAt(i);
+            String id = (String) bt.getTag();
+            bt.setText((id.equals(choice) ? "● " : "○ ") + AiRouter.displayName(id));
+        }
+    }
+
     private void save() {
         SharedPreferences.Editor ed = prefs.edit();
-        for (String id : AiRouter.ALL_IDS) {
-            if (enabled.containsKey(id)) ed.putBoolean("en_" + id, enabled.get(id).isChecked());
+        for (String id : AiRouter.CLOUD_IDS) {
             if (keys.containsKey(id)) ed.putString("key_" + id, keys.get(id).getText().toString().trim());
             if (models.containsKey(id)) ed.putString("model_" + id, models.get(id).getText().toString().trim());
         }
-        if (localUrl != null) ed.putString("url_local", localUrl.getText().toString().trim());
         if (order != null) {
             String o = order.getText().toString().trim();
             ed.putString("order", o.isEmpty() ? AiRouter.DEFAULT_ORDER : o);
+        }
+        if (gap != null) {
+            try {
+                int g = Integer.parseInt(gap.getText().toString().trim());
+                ed.putInt("bottom_gap", Math.max(0, Math.min(80, g)));
+            } catch (NumberFormatException ignored) {
+            }
         }
         ed.apply();
     }
@@ -191,17 +329,15 @@ public class SettingsActivity extends Activity {
         worker.execute(() -> {
             StringBuilder sb = new StringBuilder();
             for (String id : router.order()) {
-                if (!AiRouter.isEnabled(prefs, id)) continue;
-                if (!AiRouter.isConfigured(prefs, id)) {
-                    sb.append("— ").append(AiRouter.displayName(id)).append(": belum diisi\n");
+                if (!AiRouter.isConfigured(this, prefs, id)) {
+                    sb.append("— ").append(AiRouter.displayName(id)).append(": belum diatur\n");
                     continue;
                 }
-                final String line = router.test(id);
-                sb.append(line).append('\n');
                 final String partial = sb.toString();
-                main.post(() -> testOut.setText(partial + "⏳ …"));
+                main.post(() -> testOut.setText(partial + "⏳ " + AiRouter.displayName(id) + "…"));
+                sb.append(router.test(id)).append('\n');
             }
-            final String done = sb.length() == 0 ? "Tidak ada AI yang aktif." : sb.toString();
+            final String done = sb.toString();
             main.post(() -> testOut.setText(done));
         });
     }
@@ -220,7 +356,7 @@ public class SettingsActivity extends Activity {
                 + "\n" + (isDefault ? "✅ Sedang dipakai sebagai keyboard utama" : "⬜ Belum dipilih sebagai keyboard utama"));
     }
 
-    // ---------------------------------------------------------------- helpers UI
+    // ---------------------------------------------------------------- helper UI
 
     private LinearLayout card(LinearLayout parent, String heading) {
         LinearLayout c = new LinearLayout(this);
@@ -234,7 +370,7 @@ public class SettingsActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.topMargin = dp(16);
         parent.addView(c, lp);
-        TextView h = text(heading, 17, C_ACCENT);
+        TextView h = text(heading, 17, C_BLUE);
         h.setTypeface(Typeface.DEFAULT_BOLD);
         c.addView(h);
         return c;
@@ -255,7 +391,7 @@ public class SettingsActivity extends Activity {
         e.setText(value);
         e.setSingleLine(true);
         e.setTextColor(C_TEXT);
-        e.setHintTextColor(0xFF6B6E82);
+        e.setHintTextColor(0xFF6B6B6B);
         e.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         e.setInputType(secret
                 ? InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD
@@ -271,7 +407,18 @@ public class SettingsActivity extends Activity {
         b.setOnClickListener(l);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(8);
+        lp.topMargin = dp(6);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    private Button smallButton(String label, View.OnClickListener l) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setOnClickListener(l);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lp.setMargins(0, dp(4), dp(6), 0);
         b.setLayoutParams(lp);
         return b;
     }

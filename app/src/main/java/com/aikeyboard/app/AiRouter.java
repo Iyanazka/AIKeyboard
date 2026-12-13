@@ -6,8 +6,10 @@ import android.content.SharedPreferences;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.SocketTimeoutException;
@@ -17,17 +19,20 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Mengirim prompt ke beberapa penyedia AI secara berurutan.
- * Kalau satu penyedia kena limit / kuota habis / error, otomatis pindah ke penyedia berikutnya
- * dan penyedia yang gagal "diistirahatkan" (cooldown) sementara.
+ * Mengirim pertanyaan ke AI dengan jawaban mengalir (streaming) supaya teks langsung muncul.
+ * Mode "Otomatis": kalau satu AI kena limit / kuota habis / error, langsung pindah ke AI berikutnya.
  */
 public class AiRouter {
 
     public static final String PREFS = "ai_keyboard";
 
-    public static final String[] ALL_IDS = {"gemini", "groq", "claude", "openai", "local"};
+    /** Penyedia cloud + "device" (AI yang berjalan di HP). */
+    public static final String[] ALL_IDS = {"groq", "gemini", "openai", "claude", "device"};
+    public static final String[] CLOUD_IDS = {"groq", "gemini", "openai", "claude"};
+    public static final String DEFAULT_ORDER = "groq,gemini,openai,claude,device";
 
     public static String displayName(String id) {
         switch (id) {
@@ -35,41 +40,33 @@ public class AiRouter {
             case "groq": return "Groq";
             case "claude": return "Claude";
             case "openai": return "ChatGPT";
-            case "local": return "AI Lokal";
+            case "device": return "AI di HP";
+            case "auto": return "Otomatis";
             default: return id;
         }
     }
 
     public static String defaultModel(String id) {
         switch (id) {
-            case "gemini": return "gemini-flash-latest";
+            case "gemini": return "gemini-flash-lite-latest";
             case "groq": return "llama-3.3-70b-versatile";
             case "claude": return "claude-haiku-5-5";
-            case "openai": return "gpt-5-mini";
-            case "local": return "qwen2.5:1.5b";
+            case "openai": return "gpt-4.1-mini";
             default: return "";
         }
     }
 
-    public static final String DEFAULT_LOCAL_URL = "http://127.0.0.1:11434/v1";
-    public static final String DEFAULT_ORDER = "gemini,groq,claude,openai,local";
+    public interface Listener {
+        /** Dipanggil saat mulai mencoba satu AI. */
+        void onTrying(String provider);
 
-    /** Hasil dari satu permintaan. */
-    public static class Result {
-        public final boolean ok;
-        public final String text;
-        public final String provider;
-        public final String notes;
+        /** Teks jawaban sejauh ini (terus bertambah). */
+        void onText(String provider, String textSoFar);
 
-        Result(boolean ok, String text, String provider, String notes) {
-            this.ok = ok;
-            this.text = text;
-            this.provider = provider;
-            this.notes = notes;
-        }
+        /** Selesai. ok=false kalau semua gagal; text berisi pesan error. */
+        void onDone(boolean ok, String provider, String text, String notes);
     }
 
-    /** Error dari penyedia AI, membawa kode HTTP supaya bisa dibedakan limit vs error lain. */
     static class AiException extends Exception {
         final int code;
         final long retryAfterMs;
@@ -81,21 +78,23 @@ public class AiRouter {
         }
     }
 
+    private final Context ctx;
     private final SharedPreferences prefs;
+    private final AtomicBoolean cancelled = new AtomicBoolean(false);
+    private volatile HttpURLConnection current;
 
     public AiRouter(Context ctx) {
+        this.ctx = ctx.getApplicationContext();
         this.prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
 
-    public static boolean isEnabled(SharedPreferences p, String id) {
-        return p.getBoolean("en_" + id, !"local".equals(id));
+    public static boolean isConfigured(Context ctx, SharedPreferences p, String id) {
+        if ("device".equals(id)) return LocalAi.isReady(ctx);
+        return !p.getString("key_" + id, "").trim().isEmpty();
     }
 
-    public static boolean isConfigured(SharedPreferences p, String id) {
-        if ("local".equals(id)) {
-            return !p.getString("url_local", DEFAULT_LOCAL_URL).trim().isEmpty();
-        }
-        return !p.getString("key_" + id, "").trim().isEmpty();
+    public static String choice(SharedPreferences p) {
+        return p.getString("choice", "auto");
     }
 
     public List<String> order() {
@@ -104,67 +103,110 @@ public class AiRouter {
         for (String s : raw.split("[,\\s]+")) {
             String id = s.trim().toLowerCase(Locale.ROOT);
             if (id.equals("chatgpt")) id = "openai";
-            for (String known : ALL_IDS) {
-                if (known.equals(id) && !out.contains(id)) out.add(id);
-            }
+            if (id.equals("local") || id.equals("hp")) id = "device";
+            for (String known : ALL_IDS) if (known.equals(id) && !out.contains(id)) out.add(id);
         }
-        // penyedia yang tidak disebut di urutan tetap ditaruh di belakang
         for (String id : ALL_IDS) if (!out.contains(id)) out.add(id);
         return out;
     }
 
-    /** Dipanggil dari thread latar belakang. */
-    public Result ask(String system, String user) {
-        StringBuilder notes = new StringBuilder();
-        long now = System.currentTimeMillis();
-        boolean triedAny = false;
-
-        for (String id : order()) {
-            if (!isEnabled(prefs, id) || !isConfigured(prefs, id)) continue;
-
-            long until = prefs.getLong("cool_" + id, 0);
-            if (until > now) {
-                long sec = (until - now) / 1000;
-                notes.append(displayName(id)).append(" istirahat ").append(formatWait(sec)).append("; ");
-                continue;
-            }
-
-            triedAny = true;
+    public void cancel() {
+        cancelled.set(true);
+        HttpURLConnection c = current;
+        if (c != null) {
             try {
-                String text = callProvider(id, system, user);
-                if (text == null || text.trim().isEmpty()) {
-                    throw new AiException(0, "jawaban kosong", 0);
-                }
-                prefs.edit().remove("cool_" + id).apply();
-                return new Result(true, text.trim(), id, notes.toString());
-            } catch (AiException e) {
-                long cool = cooldownFor(e);
-                prefs.edit().putLong("cool_" + id, System.currentTimeMillis() + cool).apply();
-                notes.append(displayName(id)).append(": ").append(shortReason(e)).append("; ");
-            } catch (Exception e) {
-                prefs.edit().putLong("cool_" + id, System.currentTimeMillis() + 20_000).apply();
-                notes.append(displayName(id)).append(": ").append(e.getClass().getSimpleName()).append("; ");
+                c.disconnect();
+            } catch (Exception ignored) {
             }
         }
-
-        if (!triedAny && notes.length() == 0) {
-            return new Result(false,
-                    "Belum ada AI yang aktif. Buka aplikasi AI Keyboard lalu isi minimal satu API key.",
-                    null, "");
-        }
-        return new Result(false, "Semua AI sedang tidak bisa dipakai.\n" + notes, null, notes.toString());
+        LocalAi.stop();
     }
 
-    /** Uji satu penyedia saja (untuk tombol Tes di pengaturan). Mengabaikan cooldown. */
+    /** Dipanggil di thread latar belakang. */
+    public void ask(String system, String user, Listener l) {
+        cancelled.set(false);
+        String choice = choice(prefs);
+        List<String> candidates = new ArrayList<>();
+        if ("auto".equals(choice)) {
+            candidates.addAll(order());
+        } else {
+            candidates.add(choice);
+        }
+
+        StringBuilder notes = new StringBuilder();
+        long now = System.currentTimeMillis();
+        boolean tried = false;
+        boolean auto = "auto".equals(choice);
+
+        for (String id : candidates) {
+            if (cancelled.get()) break;
+            if (!isConfigured(ctx, prefs, id)) {
+                if (!auto) notes.append(displayName(id)).append(" belum diatur. ");
+                continue;
+            }
+            long until = prefs.getLong("cool_" + id, 0);
+            if (auto && until > now) {
+                notes.append(displayName(id)).append(" istirahat ").append(formatWait((until - now) / 1000)).append("; ");
+                continue;
+            }
+            tried = true;
+            l.onTrying(id);
+            final StringBuilder got = new StringBuilder();
+            try {
+                String text = stream(id, system, user, so -> {
+                    got.setLength(0);
+                    got.append(so);
+                    l.onText(id, so);
+                    return !cancelled.get();
+                });
+                if (cancelled.get()) {
+                    l.onDone(true, id, got.toString(), "dihentikan");
+                    return;
+                }
+                if (text == null || text.trim().isEmpty()) throw new AiException(0, "jawaban kosong", 0);
+                prefs.edit().remove("cool_" + id).apply();
+                l.onDone(true, id, text.trim(), notes.toString());
+                return;
+            } catch (AiException e) {
+                if (cancelled.get()) {
+                    l.onDone(true, id, got.toString(), "dihentikan");
+                    return;
+                }
+                prefs.edit().putLong("cool_" + id, System.currentTimeMillis() + cooldownFor(e)).apply();
+                notes.append(displayName(id)).append(": ").append(shortReason(e)).append("; ");
+                if (got.length() > 20) { // sudah sempat menjawab sebagian: jangan pindah AI
+                    l.onDone(true, id, got.toString().trim(), notes.toString());
+                    return;
+                }
+            } catch (Exception e) {
+                if (cancelled.get()) {
+                    l.onDone(true, id, got.toString(), "dihentikan");
+                    return;
+                }
+                notes.append(displayName(id)).append(": ").append(e.getMessage()).append("; ");
+            }
+        }
+
+        if (!tried && notes.length() == 0) {
+            l.onDone(false, null, "Belum ada AI yang siap. Buka aplikasi AI Keyboard: isi API key (Groq/Gemini gratis) "
+                    + "atau unduh model di bagian AI di HP.", "");
+        } else {
+            l.onDone(false, null, "Tidak ada AI yang bisa menjawab.\n" + notes, notes.toString());
+        }
+    }
+
+    /** Tes satu penyedia (untuk halaman pengaturan). */
     public String test(String id) {
         try {
-            String t = callProvider(id, "Jawab sangat singkat.", "Balas hanya dengan kata: OK");
+            long t0 = System.currentTimeMillis();
+            String t = stream(id, "Jawab sangat singkat.", "Balas hanya dengan kata: OK", null);
             prefs.edit().remove("cool_" + id).apply();
-            return "✅ " + displayName(id) + ": " + (t == null ? "" : t.trim());
+            long ms = System.currentTimeMillis() - t0;
+            return "✅ " + displayName(id) + " (" + ms + " ms): " + truncate(t == null ? "" : t.trim(), 40);
         } catch (AiException e) {
             return "❌ " + displayName(id) + ": " + shortReason(e) + " — " + truncate(e.getMessage(), 160);
         } catch (Exception e) {
-            return "❌ " + displayName(id) + ": " + e.getClass().getSimpleName() + " " + truncate(String.valueOf(e.getMessage()), 120);
+            return "❌ " + displayName(id) + ": " + truncate(String.valueOf(e.getMessage()), 160);
         }
     }
 
@@ -182,11 +224,11 @@ public class AiRouter {
                 || m.contains("credit") || m.contains("billing") || m.contains("per day") || m.contains("daily");
         if (e.code == 429 || e.code == 529 || quota) {
             if (e.retryAfterMs > 0) return Math.min(e.retryAfterMs, 6 * 3600_000L);
-            return quota ? 30 * 60_000L : 60_000L;   // kuota habis: 30 menit; rate limit: 1 menit
+            return quota ? 30 * 60_000L : 60_000L;
         }
-        if (e.code == 401 || e.code == 403) return 10 * 60_000L; // API key salah / tidak diizinkan
-        if (e.code == 404 || e.code == 400) return 5 * 60_000L;  // nama model salah
-        return 20_000L;                                          // server sibuk / jaringan
+        if (e.code == 401 || e.code == 403) return 10 * 60_000L;
+        if (e.code == 404 || e.code == 400) return 5 * 60_000L;
+        return 15_000L;
     }
 
     private static String shortReason(AiException e) {
@@ -196,7 +238,7 @@ public class AiRouter {
         if (e.code == 404) return "model tidak ditemukan";
         if (e.code == 400) return "permintaan ditolak (cek nama model)";
         if (e.code == 529 || e.code >= 500) return "server sibuk";
-        if (e.code == -1) return "tidak bisa terhubung";
+        if (e.code == -1) return "tidak ada internet / tidak bisa terhubung";
         return truncate(e.getMessage(), 60);
     }
 
@@ -213,6 +255,10 @@ public class AiRouter {
 
     // ---------------------------------------------------------------- penyedia
 
+    interface Sink {
+        boolean accept(String textSoFar);
+    }
+
     private String model(String id) {
         String m = prefs.getString("model_" + id, "").trim();
         return m.isEmpty() ? defaultModel(id) : m;
@@ -222,158 +268,194 @@ public class AiRouter {
         return prefs.getString("key_" + id, "").trim();
     }
 
-    private String callProvider(String id, String system, String user) throws Exception {
+    private static final int MAX_TOKENS = 900;
+
+    private String stream(String id, String system, String user, Sink sink) throws Exception {
         switch (id) {
-            case "gemini": return callGemini(system, user);
-            case "claude": return callClaude(system, user);
-            case "groq": return callOpenAiCompat("https://api.groq.com/openai/v1", key("groq"), model("groq"), system, user, true);
-            case "openai": return callOpenAiCompat("https://api.openai.com/v1", key("openai"), model("openai"), system, user, false);
-            case "local": {
-                String base = prefs.getString("url_local", DEFAULT_LOCAL_URL).trim();
-                return callOpenAiCompat(base, key("local"), model("local"), system, user, true);
+            case "device": {
+                try {
+                    return LocalAi.generate(ctx, system, user, 700, so -> sink == null || sink.accept(so));
+                } catch (Exception e) {
+                    throw new AiException(0, e.getMessage(), 0);
+                }
             }
+            case "gemini": return streamGemini(system, user, sink);
+            case "claude": return streamClaude(system, user, sink);
+            case "groq": return streamOpenAi("https://api.groq.com/openai/v1", key("groq"), model("groq"), system, user, sink);
+            case "openai": return streamOpenAi("https://api.openai.com/v1", key("openai"), model("openai"), system, user, sink);
             default: throw new AiException(0, "penyedia tidak dikenal", 0);
         }
     }
 
-    private String callGemini(String system, String user) throws Exception {
+    private String streamGemini(String system, String user, Sink sink) throws Exception {
         String url = "https://generativelanguage.googleapis.com/v1beta/models/"
-                + URLEncoder.encode(model("gemini"), "UTF-8") + ":generateContent";
+                + URLEncoder.encode(model("gemini"), "UTF-8") + ":streamGenerateContent?alt=sse";
         JSONObject body = new JSONObject();
         body.put("systemInstruction", new JSONObject().put("parts",
                 new JSONArray().put(new JSONObject().put("text", system))));
         body.put("contents", new JSONArray().put(new JSONObject()
                 .put("role", "user")
                 .put("parts", new JSONArray().put(new JSONObject().put("text", user)))));
+        body.put("generationConfig", new JSONObject().put("maxOutputTokens", MAX_TOKENS));
 
-        JSONObject res = post(url, body, new String[][]{{"x-goog-api-key", key("gemini")}});
-        JSONArray cands = res.optJSONArray("candidates");
-        if (cands == null || cands.length() == 0) {
-            JSONObject fb = res.optJSONObject("promptFeedback");
-            throw new AiException(0, "tidak ada jawaban" + (fb != null ? " (" + fb.optString("blockReason") + ")" : ""), 0);
-        }
-        JSONObject content = cands.getJSONObject(0).optJSONObject("content");
-        StringBuilder sb = new StringBuilder();
-        if (content != null) {
+        final StringBuilder sb = new StringBuilder();
+        sse(url, body, new String[][]{{"x-goog-api-key", key("gemini")}}, data -> {
+            JSONObject j = new JSONObject(data);
+            JSONArray cands = j.optJSONArray("candidates");
+            if (cands == null || cands.length() == 0) return true;
+            JSONObject content = cands.getJSONObject(0).optJSONObject("content");
+            if (content == null) return true;
             JSONArray parts = content.optJSONArray("parts");
-            if (parts != null) {
-                for (int i = 0; i < parts.length(); i++) {
-                    JSONObject p = parts.getJSONObject(i);
-                    if (p.optBoolean("thought", false)) continue;
-                    sb.append(p.optString("text", ""));
-                }
+            if (parts == null) return true;
+            for (int i = 0; i < parts.length(); i++) {
+                JSONObject p = parts.getJSONObject(i);
+                if (p.optBoolean("thought", false)) continue;
+                sb.append(p.optString("text", ""));
             }
-        }
+            return sink == null || sink.accept(sb.toString());
+        });
         return sb.toString();
     }
 
-    private String callClaude(String system, String user) throws Exception {
+    private String streamClaude(String system, String user, Sink sink) throws Exception {
         JSONObject body = new JSONObject();
         body.put("model", model("claude"));
-        body.put("max_tokens", 1024);
+        body.put("max_tokens", MAX_TOKENS);
+        body.put("stream", true);
         body.put("system", system);
         body.put("messages", new JSONArray().put(new JSONObject().put("role", "user").put("content", user)));
 
-        JSONObject res = post("https://api.anthropic.com/v1/messages", body, new String[][]{
+        final StringBuilder sb = new StringBuilder();
+        sse("https://api.anthropic.com/v1/messages", body, new String[][]{
                 {"x-api-key", key("claude")},
-                {"anthropic-version", "2023-06-01"}});
-        JSONArray content = res.optJSONArray("content");
-        StringBuilder sb = new StringBuilder();
-        if (content != null) {
-            for (int i = 0; i < content.length(); i++) {
-                JSONObject c = content.getJSONObject(i);
-                if ("text".equals(c.optString("type"))) sb.append(c.optString("text", ""));
+                {"anthropic-version", "2023-06-01"}}, data -> {
+            JSONObject j = new JSONObject(data);
+            String type = j.optString("type");
+            if ("content_block_delta".equals(type)) {
+                JSONObject d = j.optJSONObject("delta");
+                if (d != null && "text_delta".equals(d.optString("type"))) {
+                    sb.append(d.optString("text", ""));
+                    return sink == null || sink.accept(sb.toString());
+                }
+            } else if ("error".equals(type)) {
+                JSONObject e = j.optJSONObject("error");
+                String msg = e == null ? "error" : e.optString("type") + " " + e.optString("message");
+                throw new AiException(msg.contains("overloaded") ? 529 : 0, msg, 0);
             }
-        }
+            return true;
+        });
         return sb.toString();
     }
 
-    private String callOpenAiCompat(String base, String apiKey, String model, String system, String user,
-                                    boolean sendMaxTokens) throws Exception {
-        while (base.endsWith("/")) base = base.substring(0, base.length() - 1);
+    private String streamOpenAi(String base, String apiKey, String model, String system, String user,
+                                Sink sink) throws Exception {
         JSONObject body = new JSONObject();
         body.put("model", model);
-        if (sendMaxTokens) body.put("max_tokens", 1024);
+        body.put("stream", true);
+        body.put("max_tokens", MAX_TOKENS);
         body.put("messages", new JSONArray()
                 .put(new JSONObject().put("role", "system").put("content", system))
                 .put(new JSONObject().put("role", "user").put("content", user)));
 
-        String[][] headers = apiKey.isEmpty()
-                ? new String[0][]
-                : new String[][]{{"Authorization", "Bearer " + apiKey}};
-        JSONObject res = post(base + "/chat/completions", body, headers);
-        JSONArray choices = res.optJSONArray("choices");
-        if (choices == null || choices.length() == 0) throw new AiException(0, "tidak ada jawaban", 0);
-        JSONObject msg = choices.getJSONObject(0).optJSONObject("message");
-        String text = msg == null ? "" : msg.optString("content", "");
-        // beberapa model lokal menaruh proses berpikir di <think>...</think>
-        return text.replaceAll("(?s)<think>.*?</think>", "").trim();
+        final StringBuilder sb = new StringBuilder();
+        sse(base + "/chat/completions", body, new String[][]{{"Authorization", "Bearer " + apiKey}}, data -> {
+            JSONObject j = new JSONObject(data);
+            JSONArray choices = j.optJSONArray("choices");
+            if (choices == null || choices.length() == 0) return true;
+            JSONObject delta = choices.getJSONObject(0).optJSONObject("delta");
+            if (delta == null) return true;
+            Object c = delta.opt("content");
+            if (c instanceof String) {
+                sb.append((String) c);
+                return sink == null || sink.accept(sb.toString());
+            }
+            return true;
+        });
+        return sb.toString();
     }
 
-    // ---------------------------------------------------------------- HTTP
+    // ---------------------------------------------------------------- HTTP + SSE
 
-    private static JSONObject post(String url, JSONObject body, String[][] headers) throws Exception {
+    interface DataHandler {
+        /** @return false untuk berhenti membaca. */
+        boolean onData(String data) throws Exception;
+    }
+
+    private void sse(String url, JSONObject body, String[][] headers, DataHandler h) throws Exception {
         HttpURLConnection c;
         try {
             c = (HttpURLConnection) new URL(url).openConnection();
         } catch (Exception e) {
-            throw new AiException(-1, "URL tidak valid: " + url, 0);
+            throw new AiException(-1, "URL tidak valid", 0);
         }
+        current = c;
         c.setRequestMethod("POST");
-        c.setConnectTimeout(15_000);
-        c.setReadTimeout(60_000);
+        c.setConnectTimeout(10_000);
+        c.setReadTimeout(45_000);
         c.setDoOutput(true);
         c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
-        c.setRequestProperty("Accept", "application/json");
-        for (String[] h : headers) c.setRequestProperty(h[0], h[1]);
+        c.setRequestProperty("Accept", "text/event-stream");
+        for (String[] hh : headers) c.setRequestProperty(hh[0], hh[1]);
 
-        int code;
-        String text;
-        String ra = null;
         try {
             byte[] out = body.toString().getBytes(StandardCharsets.UTF_8);
             try (OutputStream os = c.getOutputStream()) {
                 os.write(out);
             }
-            code = c.getResponseCode();
-            ra = c.getHeaderField("Retry-After");
-            InputStream in = code >= 400 ? c.getErrorStream() : c.getInputStream();
-            text = in == null ? "" : readAll(in);
+            int code = c.getResponseCode();
+            if (code >= 400) {
+                String ra = c.getHeaderField("Retry-After");
+                InputStream es = c.getErrorStream();
+                String text = es == null ? "" : readAll(es);
+                long retry = 0;
+                if (ra != null) {
+                    try {
+                        retry = (long) (Double.parseDouble(ra.trim()) * 1000);
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+                throw new AiException(code, "HTTP " + code + ": " + errorMessage(text), retry);
+            }
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (cancelled.get()) break;
+                    if (!line.startsWith("data:")) continue;
+                    String data = line.substring(5).trim();
+                    if (data.isEmpty()) continue;
+                    if (data.equals("[DONE]")) break;
+                    try {
+                        if (!h.onData(data)) break;
+                    } catch (AiException e) {
+                        throw e;
+                    } catch (Exception ignored) {
+                        // potongan yang tidak bisa dibaca dilewati
+                    }
+                }
+            }
         } catch (SocketTimeoutException e) {
-            throw new AiException(-1, "waktu habis menunggu jawaban", 0);
+            throw new AiException(-1, "waktu habis", 0);
         } catch (java.io.IOException e) {
+            if (cancelled.get()) return;
             throw new AiException(-1, "jaringan: " + e.getMessage(), 0);
         } finally {
+            current = null;
             c.disconnect();
         }
+    }
 
-        if (code >= 400) {
-            long retry = 0;
-            if (ra != null) {
-                try {
-                    retry = (long) (Double.parseDouble(ra.trim()) * 1000);
-                } catch (NumberFormatException ignored) {
-                }
-            }
-            String msg = text;
-            try {
-                JSONObject j = new JSONObject(text);
-                Object err = j.opt("error");
-                if (err instanceof JSONObject) {
-                    JSONObject eo = (JSONObject) err;
-                    msg = eo.optString("message", text) + " " + eo.optString("status", "") + " " + eo.optString("type", "");
-                } else if (err instanceof String) {
-                    msg = (String) err;
-                }
-            } catch (Exception ignored) {
-            }
-            throw new AiException(code, "HTTP " + code + ": " + msg.trim(), retry);
-        }
+    private static String errorMessage(String text) {
         try {
-            return new JSONObject(text);
-        } catch (Exception e) {
-            throw new AiException(0, "jawaban bukan JSON: " + truncate(text, 80), 0);
+            JSONObject j = new JSONObject(text);
+            Object err = j.opt("error");
+            if (err instanceof JSONObject) {
+                JSONObject eo = (JSONObject) err;
+                return (eo.optString("message", text) + " " + eo.optString("status", "") + " " + eo.optString("type", "")).trim();
+            }
+            if (err instanceof String) return (String) err;
+        } catch (Exception ignored) {
         }
+        return truncate(text, 200);
     }
 
     private static String readAll(InputStream in) throws java.io.IOException {

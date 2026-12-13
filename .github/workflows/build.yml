@@ -7,6 +7,9 @@ on:
 permissions:
   contents: write
 
+env:
+  LLAMA_CPP_SHA: 4a32c88fe947583bd873da67a441138944e690a8
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -21,6 +24,15 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.11.1
+
+      - name: Unduh llama.cpp (mesin AI di HP)
+        run: |
+          mkdir -p third_party/llama.cpp
+          cd third_party/llama.cpp
+          git init -q
+          git remote add origin https://github.com/ggml-org/llama.cpp
+          git fetch -q --depth 1 origin ${{ env.LLAMA_CPP_SHA }}
+          git checkout -q FETCH_HEAD
 
       - name: Build APK
         run: gradle assembleRelease --no-daemon --stacktrace
@@ -37,7 +49,7 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: build-${{ github.run_number }}
-          name: AI Keyboard (build ${{ github.run_number }})
-          body: "Unduh AIKeyboard.apk di bawah, lalu instal di HP Android."
+          tag_name: v2-build-${{ github.run_number }}
+          name: AI Keyboard v2 (build ${{ github.run_number }})
+          body: "Unduh AIKeyboard.apk di bawah, lalu instal di HP Android (64-bit)."
           files: AIKeyboard.apk
