@@ -43,6 +43,8 @@ public class SettingsActivity extends Activity {
 
     private SharedPreferences prefs;
     private final Map<String, EditText> keys = new HashMap<>();
+    private final Map<String, EditText> keys2 = new HashMap<>();
+    private final Map<String, Button> keyModeBtn = new HashMap<>();
     private final Map<String, EditText> models = new HashMap<>();
     private final Map<String, TextView> provStatus = new HashMap<>();
     private final Map<String, LinearLayout> provModels = new HashMap<>();
@@ -162,7 +164,7 @@ public class SettingsActivity extends Activity {
                 AiRouter r = new AiRouter(this);
                 StringBuilder sb = new StringBuilder();
                 for (String id : AiRouter.CLOUD_IDS) {
-                    if (prefs.getString("key_" + id, "").trim().isEmpty()) {
+                    if (AiRouter.slots(prefs, id).isEmpty()) {
                         sb.append("— ").append(AiRouter.displayName(id)).append(": belum diisi\n");
                     } else {
                         sb.append(r.checkProvider(id)).append('\n');
@@ -287,9 +289,20 @@ public class SettingsActivity extends Activity {
         h.setTypeface(Typeface.DEFAULT_BOLD);
         h.setPadding(0, dp(12), 0, 0);
         parent.addView(h);
-        EditText k = input("API key " + AiRouter.displayName(id), prefs.getString("key_" + id, ""), true);
+        EditText k = input("API key 1 " + AiRouter.displayName(id), prefs.getString("key_" + id, ""), true);
         parent.addView(k);
         keys.put(id, k);
+        EditText k2 = input("API key 2 (cadangan, opsional)", prefs.getString("key2_" + id, ""), true);
+        parent.addView(k2);
+        keys2.put(id, k2);
+        Button mode = button("", v -> {
+            String cur = prefs.getString("keys_mode_" + id, "2");
+            prefs.edit().putString("keys_mode_" + id, "1".equals(cur) ? "2" : "1").apply();
+            refreshKeyMode(id);
+        });
+        parent.addView(mode);
+        keyModeBtn.put(id, mode);
+        refreshKeyMode(id);
         EditText m = input("Model (bawaan: " + AiRouter.defaultModel(id) + ")", prefs.getString("model_" + id, ""), false);
         parent.addView(m);
         models.put(id, m);
@@ -304,10 +317,17 @@ public class SettingsActivity extends Activity {
         showProvider(id, false);
     }
 
+    private void refreshKeyMode(String id) {
+        boolean two = !"1".equals(prefs.getString("keys_mode_" + id, "2"));
+        keyModeBtn.get(id).setText(two
+                ? "Mode: 2 API (kalau API 1 habis, otomatis pakai API 2) — ketuk untuk ganti"
+                : "Mode: 1 API saja — ketuk untuk ganti");
+    }
+
     private void checkOne(String id) {
         save();
         TextView st = provStatus.get(id);
-        if (prefs.getString("key_" + id, "").trim().isEmpty()) {
+        if (AiRouter.slots(prefs, id).isEmpty()) {
             st.setText("Isi API key dulu.");
             return;
         }
@@ -379,21 +399,27 @@ public class SettingsActivity extends Activity {
         StringBuilder state = new StringBuilder();
         LocalAi.Model active = LocalAi.activeModel(this);
         for (LocalAi.Model m : LocalAi.MODELS) {
-            int[] prog = LocalAi.downloadProgress(this, m);
+            long[] prog = LocalAi.downloadProgress(this, m);
             boolean done = LocalAi.isDownloaded(this, m);
             boolean isActive = active != null && active.id.equals(m.id);
             TextView st = modelStatus.get(m.id);
             ProgressBar pb = modelProgress.get(m.id);
             String key;
-            if (prog != null && prog[0] >= 0) {
-                st.setText("Mengunduh… " + prog[0] + "%");
+            if (prog != null && prog[1] == LocalAi.DL_RUNNING) {
+                String extra = "";
+                DownloadService.State s0 = DownloadService.STATES.get(m.id);
+                if (s0 != null && s0.retries > 0 && prog[2] == 0) extra = " · menyambung ulang…";
+                st.setText("Mengunduh… " + prog[0] + "% · " + DownloadService.speedText(prog[2]) + extra);
                 pb.setVisibility(View.VISIBLE);
-                pb.setProgress(prog[0]);
+                pb.setProgress((int) prog[0]);
                 key = "dl";
             } else if (prog != null) {
-                st.setText("Unduhan gagal. Coba lagi (pastikan internet stabil).");
-                pb.setVisibility(View.GONE);
-                key = "fail";
+                String err = LocalAi.downloadError(m);
+                st.setText("Terhenti di " + prog[0] + "%. Tekan Lanjutkan (tidak mulai dari awal)."
+                        + (err.isEmpty() ? "" : "\n" + err));
+                pb.setVisibility(View.VISIBLE);
+                pb.setProgress((int) prog[0]);
+                key = "paused";
             } else if (done) {
                 st.setText(isActive ? "✓ Terpasang · sedang dipakai" : "✓ Terpasang");
                 pb.setVisibility(View.GONE);
@@ -412,13 +438,30 @@ public class SettingsActivity extends Activity {
         }
     }
 
+    private void askNotifPermission() {
+        if (android.os.Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 8);
+        }
+    }
+
     private void buildModelButtons(LocalAi.Model m) {
         LinearLayout btns = modelButtons.get(m.id);
         btns.removeAllViews();
-        int[] prog = LocalAi.downloadProgress(this, m);
+        long[] prog = LocalAi.downloadProgress(this, m);
         boolean done = LocalAi.isDownloaded(this, m);
         LocalAi.Model active = LocalAi.activeModel(this);
-        if (prog != null && prog[0] >= 0) {
+        if (prog != null && prog[1] == LocalAi.DL_RUNNING) {
+            btns.addView(smallButton("Batal", v -> {
+                LocalAi.cancelDownload(this, m);
+                lastModelState = "";
+            }));
+        } else if (prog != null) {
+            btns.addView(smallButton("Lanjutkan", v -> {
+                askNotifPermission();
+                LocalAi.startDownload(this, m);
+                lastModelState = "";
+            }));
             btns.addView(smallButton("Batal", v -> {
                 LocalAi.cancelDownload(this, m);
                 lastModelState = "";
@@ -445,9 +488,9 @@ public class SettingsActivity extends Activity {
             }));
         } else {
             btns.addView(smallButton("Unduh (" + m.sizeText() + ")", v -> {
+                askNotifPermission();
                 LocalAi.startDownload(this, m);
-                if (LocalAi.activeId(this).isEmpty()) LocalAi.setActive(this, m.id);
-                Toast.makeText(this, "Mengunduh " + m.name + "…", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, "Mengunduh " + m.name + "… (boleh tinggalkan aplikasi)", Toast.LENGTH_SHORT).show();
                 lastModelState = "";
             }));
         }
@@ -468,6 +511,7 @@ public class SettingsActivity extends Activity {
         SharedPreferences.Editor ed = prefs.edit();
         for (String id : AiRouter.CLOUD_IDS) {
             if (keys.containsKey(id)) ed.putString("key_" + id, keys.get(id).getText().toString().trim());
+            if (keys2.containsKey(id)) ed.putString("key2_" + id, keys2.get(id).getText().toString().trim());
             if (models.containsKey(id)) ed.putString("model_" + id, models.get(id).getText().toString().trim());
         }
         if (order != null) {

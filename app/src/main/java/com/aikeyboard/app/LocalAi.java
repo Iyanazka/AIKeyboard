@@ -1,10 +1,7 @@
 package com.aikeyboard.app;
 
-import android.app.DownloadManager;
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.database.Cursor;
-import android.net.Uri;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -75,44 +72,36 @@ public final class LocalAi {
         return new File(modelDir(ctx), m.file);
     }
 
+    public static File partFile(Context ctx, Model m) {
+        return new File(modelDir(ctx), m.file + ".part");
+    }
+
     public static boolean isDownloaded(Context ctx, Model m) {
-        if (downloadId(ctx, m) >= 0) downloadProgress(ctx, m);   // bereskan status unduhan yang sudah selesai
         File f = modelFile(ctx, m);
-        return f.exists() && f.length() >= m.size * 0.98 && downloadId(ctx, m) < 0;
+        return f.exists() && f.length() >= m.size * 0.98;
     }
 
     private static SharedPreferences prefs(Context ctx) {
         return ctx.getSharedPreferences(AiRouter.PREFS, Context.MODE_PRIVATE);
     }
 
-    public static long downloadId(Context ctx, Model m) {
-        return prefs(ctx).getLong("dl_" + m.id, -1);
-    }
-
+    /** Mulai atau lanjutkan unduhan (pengunduh sendiri: paralel + otomatis menyambung). */
     public static void startDownload(Context ctx, Model m) {
-        File f = modelFile(ctx, m);
-        if (f.exists()) //noinspection ResultOfMethodCallIgnored
-            f.delete();
-        DownloadManager dm = (DownloadManager) ctx.getSystemService(Context.DOWNLOAD_SERVICE);
-        DownloadManager.Request r = new DownloadManager.Request(Uri.parse(m.url));
-        r.setTitle("Model AI: " + m.name);
-        r.setDescription("CNLI Keyboard sedang mengunduh model AI");
-        r.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-        r.setDestinationInExternalFilesDir(ctx, "models", m.file);
-        long id = dm.enqueue(r);
-        prefs(ctx).edit().putLong("dl_" + m.id, id).apply();
+        DownloadService.start(ctx, m.id);
     }
 
     public static void cancelDownload(Context ctx, Model m) {
-        long id = downloadId(ctx, m);
-        if (id >= 0) {
-            DownloadManager dm = (DownloadManager) ctx.getSystemService(Context.DOWNLOAD_SERVICE);
-            dm.remove(id);
+        DownloadService.State st = DownloadService.STATES.get(m.id);
+        if (st != null && st.status == DownloadService.RUNNING) {
+            DownloadService.cancel(ctx, m.id);   // layanan akan menghapus file sementara
+        } else {
+            SharedPreferences.Editor ed = prefs(ctx).edit().remove("dlp_" + m.id).remove("dlt_" + m.id);
+            for (int i = 0; i < 8; i++) ed.remove("dls_" + m.id + "_" + i);
+            ed.apply();
+            File part = partFile(ctx, m);
+            if (part.exists()) //noinspection ResultOfMethodCallIgnored
+                part.delete();
         }
-        prefs(ctx).edit().remove("dl_" + m.id).apply();
-        File f = modelFile(ctx, m);
-        if (f.exists()) //noinspection ResultOfMethodCallIgnored
-            f.delete();
     }
 
     public static void deleteModel(Context ctx, Model m) {
@@ -123,38 +112,38 @@ public final class LocalAi {
             }
         }
         cancelDownload(ctx, m);
+        File f = modelFile(ctx, m);
+        if (f.exists()) //noinspection ResultOfMethodCallIgnored
+            f.delete();
     }
 
+    public static final int DL_RUNNING = 1, DL_FAILED = 2, DL_PAUSED = 3;
+
     /**
-     * Status unduhan: [persen 0..100, status DownloadManager] atau null kalau tidak sedang mengunduh.
-     * Sekaligus membereskan status kalau unduhan sudah selesai/gagal.
+     * Status unduhan: {persen, status, kecepatan KB/s} — status DL_RUNNING / DL_FAILED / DL_PAUSED.
+     * null kalau tidak ada unduhan.
      */
-    public static int[] downloadProgress(Context ctx, Model m) {
-        long id = downloadId(ctx, m);
-        if (id < 0) return null;
-        DownloadManager dm = (DownloadManager) ctx.getSystemService(Context.DOWNLOAD_SERVICE);
-        Cursor c = dm.query(new DownloadManager.Query().setFilterById(id));
-        try {
-            if (c == null || !c.moveToFirst()) {
-                prefs(ctx).edit().remove("dl_" + m.id).apply();
-                return null;
-            }
-            int status = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
-            long done = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR));
-            long total = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES));
-            if (total <= 0) total = m.size;
-            if (status == DownloadManager.STATUS_SUCCESSFUL) {
-                prefs(ctx).edit().remove("dl_" + m.id).apply();
-                return null;
-            }
-            if (status == DownloadManager.STATUS_FAILED) {
-                prefs(ctx).edit().remove("dl_" + m.id).apply();
-                return new int[]{-1, status};
-            }
-            return new int[]{(int) Math.min(100, done * 100 / Math.max(1, total)), status};
-        } finally {
-            if (c != null) c.close();
+    public static long[] downloadProgress(Context ctx, Model m) {
+        DownloadService.State st = DownloadService.STATES.get(m.id);
+        if (st != null && st.status == DownloadService.RUNNING) {
+            long pct = st.done.get() * 100 / Math.max(1, st.total);
+            return new long[]{Math.min(100, pct), DL_RUNNING, st.speed};
         }
+        boolean pending = prefs(ctx).getBoolean("dlp_" + m.id, false);
+        if (!pending) return null;
+        // ada unduhan yang belum selesai (gagal / aplikasi sempat ditutup)
+        File part = partFile(ctx, m);
+        long done = 0;
+        for (int i = 0; i < 8; i++) done += prefs(ctx).getLong("dls_" + m.id + "_" + i, 0);
+        long total = prefs(ctx).getLong("dlt_" + m.id, m.size);
+        long pct = part.exists() ? Math.min(99, done * 100 / Math.max(1, total)) : 0;
+        int code = (st != null && st.status == DownloadService.FAILED) ? DL_FAILED : DL_PAUSED;
+        return new long[]{pct, code, 0};
+    }
+
+    public static String downloadError(Model m) {
+        DownloadService.State st = DownloadService.STATES.get(m.id);
+        return st == null ? "" : st.error;
     }
 
     // ------------------------------------------------------------------ pemakaian

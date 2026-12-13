@@ -16,5 +16,8 @@ Keyboard Android dengan **Asisten AI di dalam keyboard**. Ketik pertanyaan atau 
 - Tampilan baru: tombol [✎ Ketik | ✦ AI], pil Suara, tombol bulat ?123 & Enter, koma+emoji, tombol 🌐.
 - **Mode satu tangan** (kiri/kanan) dan **mode melayang** (keyboard bisa digeser), plus pilihan ukuran tombol Kecil/Sedang/Besar.
 
+- **2 API key per AI**: mode 2 API (kalau API 1 kena limit otomatis pakai API 2) atau mode 1 API.
+- **Pengunduh model baru**: 4 koneksi paralel, otomatis menyambung & melanjutkan kalau koneksi putus, tetap jalan saat layar mati.
+
 ## Build
 GitHub Actions otomatis membangun APK (arm64) setiap ada perubahan, lalu menerbitkannya di halaman **Releases**.

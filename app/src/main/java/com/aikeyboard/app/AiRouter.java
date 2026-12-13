@@ -91,7 +91,29 @@ public class AiRouter {
 
     public static boolean isConfigured(Context ctx, SharedPreferences p, String id) {
         if ("device".equals(id)) return LocalAi.isReady(ctx);
-        return !p.getString("key_" + id, "").trim().isEmpty();
+        return !slots(p, id).isEmpty();
+    }
+
+    /**
+     * Slot API key yang dipakai: 1 dan/atau 2.
+     * Mode "2" (bawaan) = pakai kedua key bergantian kalau satu kena limit; mode "1" = hanya satu key.
+     */
+    public static List<Integer> slots(SharedPreferences p, String id) {
+        List<Integer> out = new ArrayList<>();
+        boolean k1 = !p.getString("key_" + id, "").trim().isEmpty();
+        boolean k2 = !p.getString("key2_" + id, "").trim().isEmpty();
+        boolean two = !"1".equals(p.getString("keys_mode_" + id, "2"));
+        if (k1) out.add(1);
+        if (k2 && (two || !k1)) out.add(2);
+        return out;
+    }
+
+    public static String slotKey(SharedPreferences p, String id, int slot) {
+        return p.getString((slot == 2 ? "key2_" : "key_") + id, "").trim();
+    }
+
+    private static String label(String id, int slot) {
+        return displayName(id) + (slot == 2 ? " (API 2)" : "");
     }
 
     public static String choice(SharedPreferences p) {
@@ -149,46 +171,54 @@ public class AiRouter {
                 notes.append(displayName(id)).append(" tidak tersedia; ");
                 continue;
             }
-            long until = prefs.getLong("cool_" + id, 0);
-            if (auto && until > now) {
-                notes.append(displayName(id)).append(" istirahat ").append(formatWait((until - now) / 1000)).append("; ");
-                continue;
-            }
-            tried = true;
-            l.onTrying(id);
-            final StringBuilder got = new StringBuilder();
-            try {
-                String text = stream(id, system, user, so -> {
-                    got.setLength(0);
-                    got.append(so);
-                    l.onText(id, so);
-                    return !cancelled.get();
-                });
-                if (cancelled.get()) {
-                    l.onDone(true, id, got.toString(), "dihentikan");
-                    return;
+            List<Integer> slotList = "device".equals(id) ? java.util.Collections.singletonList(1) : slots(prefs, id);
+            for (int slot : slotList) {
+                if (cancelled.get()) break;
+                String coolKey = "cool_" + id + "_" + slot;
+                long until = prefs.getLong(coolKey, 0);
+                if (until > now && (auto || slotList.size() > 1)) {
+                    notes.append(label(id, slot)).append(" istirahat ").append(formatWait((until - now) / 1000)).append("; ");
+                    continue;
                 }
-                if (text == null || text.trim().isEmpty()) throw new AiException(0, "jawaban kosong", 0);
-                prefs.edit().remove("cool_" + id).apply();
-                l.onDone(true, id, text.trim(), notes.toString());
-                return;
-            } catch (AiException e) {
-                if (cancelled.get()) {
-                    l.onDone(true, id, got.toString(), "dihentikan");
+                tried = true;
+                keyOverride = "device".equals(id) ? null : slotKey(prefs, id, slot);
+                l.onTrying(id);
+                final StringBuilder got = new StringBuilder();
+                try {
+                    String text = stream(id, system, user, so -> {
+                        got.setLength(0);
+                        got.append(so);
+                        l.onText(id, so);
+                        return !cancelled.get();
+                    });
+                    if (cancelled.get()) {
+                        l.onDone(true, id, got.toString(), "dihentikan");
+                        return;
+                    }
+                    if (text == null || text.trim().isEmpty()) throw new AiException(0, "jawaban kosong", 0);
+                    prefs.edit().remove(coolKey).apply();
+                    l.onDone(true, id, text.trim(), notes.toString() + (slot == 2 ? "pakai API 2" : ""));
                     return;
+                } catch (AiException e) {
+                    if (cancelled.get()) {
+                        l.onDone(true, id, got.toString(), "dihentikan");
+                        return;
+                    }
+                    prefs.edit().putLong(coolKey, System.currentTimeMillis() + cooldownFor(e)).apply();
+                    notes.append(label(id, slot)).append(": ").append(shortReason(e)).append("; ");
+                    if (got.length() > 20) { // sudah sempat menjawab sebagian: jangan pindah AI
+                        l.onDone(true, id, got.toString().trim(), notes.toString());
+                        return;
+                    }
+                } catch (Exception e) {
+                    if (cancelled.get()) {
+                        l.onDone(true, id, got.toString(), "dihentikan");
+                        return;
+                    }
+                    notes.append(label(id, slot)).append(": ").append(e.getMessage()).append("; ");
+                } finally {
+                    keyOverride = null;
                 }
-                prefs.edit().putLong("cool_" + id, System.currentTimeMillis() + cooldownFor(e)).apply();
-                notes.append(displayName(id)).append(": ").append(shortReason(e)).append("; ");
-                if (got.length() > 20) { // sudah sempat menjawab sebagian: jangan pindah AI
-                    l.onDone(true, id, got.toString().trim(), notes.toString());
-                    return;
-                }
-            } catch (Exception e) {
-                if (cancelled.get()) {
-                    l.onDone(true, id, got.toString(), "dihentikan");
-                    return;
-                }
-                notes.append(displayName(id)).append(": ").append(e.getMessage()).append("; ");
             }
         }
 
@@ -200,24 +230,41 @@ public class AiRouter {
         }
     }
 
-    /** Tes satu penyedia (untuk halaman pengaturan). */
+    /** Tes satu penyedia, semua API key-nya (untuk halaman pengaturan). */
     public String test(String id) {
+        if ("device".equals(id)) return testSlot(id, 1);
+        StringBuilder sb = new StringBuilder();
+        for (int slot : slots(prefs, id)) {
+            if (sb.length() > 0) sb.append('\n');
+            sb.append(testSlot(id, slot));
+        }
+        return sb.length() == 0 ? "— " + displayName(id) + ": belum diatur" : sb.toString();
+    }
+
+    public String testSlot(String id, int slot) {
+        keyOverride = "device".equals(id) ? null : slotKey(prefs, id, slot);
         try {
             long t0 = System.currentTimeMillis();
             String t = stream(id, "Jawab sangat singkat.", "Balas hanya dengan kata: OK", null);
-            prefs.edit().remove("cool_" + id).apply();
+            prefs.edit().remove("cool_" + id + "_" + slot).apply();
             long ms = System.currentTimeMillis() - t0;
-            return "✅ " + displayName(id) + " (" + ms + " ms): " + truncate(t == null ? "" : t.trim(), 40);
+            return "✅ " + label(id, slot) + " (" + ms + " ms): " + truncate(t == null ? "" : t.trim(), 40);
         } catch (AiException e) {
-            return "❌ " + displayName(id) + ": " + shortReason(e) + " — " + truncate(e.getMessage(), 160);
+            return "❌ " + label(id, slot) + ": " + shortReason(e) + " — " + truncate(e.getMessage(), 160);
         } catch (Exception e) {
-            return "❌ " + displayName(id) + ": " + truncate(String.valueOf(e.getMessage()), 160);
+            return "❌ " + label(id, slot) + ": " + truncate(String.valueOf(e.getMessage()), 160);
+        } finally {
+            keyOverride = null;
         }
     }
 
     public void clearCooldowns() {
         SharedPreferences.Editor ed = prefs.edit();
-        for (String id : ALL_IDS) ed.remove("cool_" + id);
+        for (String id : ALL_IDS) {
+            ed.remove("cool_" + id);
+            ed.remove("cool_" + id + "_1");
+            ed.remove("cool_" + id + "_2");
+        }
         ed.apply();
     }
 
@@ -274,7 +321,25 @@ public class AiRouter {
         SharedPreferences.Editor ed = prefs.edit();
         ed.putLong("avail_time_" + id, System.currentTimeMillis());
         try {
-            List<String> models = fetchModels(id);
+            List<String> models = null;
+            AiException last = null;
+            StringBuilder perKey = new StringBuilder();
+            for (int slot : slots(prefs, id)) {
+                keyOverride = slotKey(prefs, id, slot);
+                try {
+                    List<String> ms = fetchModels(id);
+                    if (models == null) models = ms;
+                    perKey.append(slot == 1 ? " · API 1 OK" : " · API 2 OK");
+                } catch (AiException e) {
+                    if (e.code == 429 && models == null) models = cachedModels(prefs, id);
+                    last = e;
+                    perKey.append(slot == 1 ? " · API 1 " : " · API 2 ").append(shortReason(e));
+                } finally {
+                    keyOverride = null;
+                }
+            }
+            if (models == null) throw last != null ? last : new AiException(0, "belum ada API key", 0);
+            lastCheckDetail = perKey.toString();
             JSONArray a = new JSONArray();
             for (String m : models) a.put(m);
             ed.putString("models_" + id, a.toString());
@@ -284,7 +349,7 @@ public class AiRouter {
                 ed.putString("model_" + id, pickDefault(id, models));
             }
             ed.apply();
-            return "✅ " + displayName(id) + ": tersedia, " + models.size() + " model";
+            return "✅ " + displayName(id) + ": tersedia, " + models.size() + " model" + lastCheckDetail;
         } catch (AiException e) {
             String why = shortReason(e);
             // limit habis berarti key-nya tetap berlaku
@@ -444,7 +509,12 @@ public class AiRouter {
         return m.isEmpty() ? defaultModel(id) : m;
     }
 
+    private volatile String keyOverride = null;
+    private String lastCheckDetail = "";
+
     private String key(String id) {
+        if (keyOverride != null) return keyOverride;
+        for (int slot : slots(prefs, id)) return slotKey(prefs, id, slot);
         return prefs.getString("key_" + id, "").trim();
     }
 
