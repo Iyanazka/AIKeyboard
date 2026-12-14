@@ -11,7 +11,7 @@ import android.view.View;
 public class IconView extends View {
 
     public static final int GRID = 1, SPARKLE = 2, CLIP = 3, ENTER = 4, SHIFT = 5, SHIFT_LOCK = 6,
-            DEL = 7, EMOJI = 8, KEYBOARD = 9, GEAR = 10, STOP = 11, MIC = 12, TRASH = 13, PENCIL = 14, GLOBE = 15, ONEHAND = 16, FLOAT = 17, SHIFT_ON = 18, FULL = 19;
+            DEL = 7, EMOJI = 8, KEYBOARD = 9, GEAR = 10, STOP = 11, MIC = 12, TRASH = 13, PENCIL = 14, GLOBE = 15, ONEHAND = 16, FLOAT = 17, SHIFT_ON = 18, FULL = 19, BACK = 20, BARS = 21;
 
     private int icon;
     private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -211,6 +211,24 @@ public class IconView extends View {
                 float rr = s * 0.08f;
                 c.drawRoundRect(new RectF(l - s * 0.1f, t + s * 0.15f, r + s * 0.1f, b - s * 0.15f), rr, rr, p);
                 c.drawLine(l + s * 0.15f, cy, r - s * 0.15f, cy, p);
+                break;
+            }
+            case BACK: {
+                path.moveTo(cx + s * 0.18f, t + s * 0.08f);
+                path.lineTo(cx - s * 0.22f, cy);
+                path.lineTo(cx + s * 0.18f, b - s * 0.08f);
+                c.drawPath(path, p);
+                break;
+            }
+            case BARS: {
+                float bw = s * 0.12f;
+                float[] hs = {0.45f, 0.85f, 0.6f};
+                p.setStrokeWidth(bw);
+                for (int i = 0; i < 3; i++) {
+                    float x = cx + (i - 1) * s * 0.28f;
+                    float hh = s * hs[i] / 2f;
+                    c.drawLine(x, cy - hh, x, cy + hh, p);
+                }
                 break;
             }
             case STOP: {

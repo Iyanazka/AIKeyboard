@@ -36,6 +36,7 @@ public final class Dictionary {
         public final List<String> suggestions;   // [0] = saran utama (tengah)
         public final String autocorrect;         // null kalau tidak perlu dikoreksi
         public final boolean typedKnown;
+        public String emoji;                     // emoji yang cocok dengan kata (boleh null)
 
         Result(String typed, List<String> s, String ac, boolean known) {
             this.typed = typed;
@@ -52,6 +53,10 @@ public final class Dictionary {
     private String[] sorted = new String[0];
     private int[] sortedRank = new int[0];
     private final Set<String> learned = new HashSet<>();
+    private final HashMap<String, String[]> emojiMap = new HashMap<>();
+    private final HashMap<String, Integer> bigrams = new HashMap<>();
+    public boolean loadError = false;
+    private int bigramWrites = 0;
     private final SharedPreferences prefs;
 
     private static volatile Dictionary cached;
@@ -75,14 +80,40 @@ public final class Dictionary {
         this.locale = new Locale(lang);
         this.prefs = ctx.getSharedPreferences(AiRouter.PREFS, Context.MODE_PRIVATE);
         List<String> words = new ArrayList<>(30000);
+        // catatan: alat build Android membongkar file .gz di assets, jadi yang ada di APK adalah .txt
+        for (String name : new String[]{"dict/" + lang + ".txt", "dict/" + lang + ".txt.gz"}) {
+            if (!words.isEmpty()) break;
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(name.endsWith(".gz")
+                    ? new GZIPInputStream(ctx.getAssets().open(name)) : ctx.getAssets().open(name), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    line = line.trim();
+                    if (!line.isEmpty()) words.add(line);
+                }
+            } catch (Exception ignored) {
+                words.clear();
+            }
+        }
+        loadError = words.isEmpty();
+        // emoji untuk kata (dari data Unicode CLDR)
         try (BufferedReader br = new BufferedReader(new InputStreamReader(
-                new GZIPInputStream(ctx.getAssets().open("dict/" + lang + ".txt.gz")), StandardCharsets.UTF_8))) {
+                ctx.getAssets().open("emoji/kw_" + lang + ".txt"), StandardCharsets.UTF_8))) {
             String line;
             while ((line = br.readLine()) != null) {
-                line = line.trim();
-                if (!line.isEmpty()) words.add(line);
+                int t = line.indexOf('\t');
+                if (t > 0) emojiMap.put(line.substring(0, t), line.substring(t + 1).split(" "));
             }
         } catch (Exception ignored) {
+        }
+        // pasangan kata yang pernah diketik pengguna (untuk tebakan kata berikutnya)
+        for (String l : prefs.getString("bigram_" + lang, "").split("\n")) {
+            int t = l.lastIndexOf('\t');
+            if (t > 0) {
+                try {
+                    bigrams.put(l.substring(0, t), Integer.parseInt(l.substring(t + 1)));
+                } catch (NumberFormatException ignored) {
+                }
+            }
         }
         byRank = words.toArray(new String[0]);
         for (int i = 0; i < byRank.length; i++) rank.put(byRank[i], i);
@@ -165,11 +196,12 @@ public final class Dictionary {
                 float limit = L <= 3 ? 0.7f : L <= 5 ? 1.0f : 1.6f;
                 int fixRank = rank.containsKey(bestFix) ? rank.get(bestFix) : 5000;
                 boolean ok = rawEdit <= limit;
-                if (ok && L <= 3) {
-                    // kata pendek: koreksi hanya kalau hasilnya kata sangat umum dan bukan awal kata lain
+                if (ok) {
+                    // kalau huruf yang diketik adalah awal kata yang lebih umum, anggap kata belum selesai
                     List<String> comp = completions(lower, 1);
                     int compRank = comp.isEmpty() ? Integer.MAX_VALUE : rank.get(comp.get(0));
-                    ok = fixRank < 300 && compRank > fixRank * 4;
+                    if (L <= 3) ok = fixRank < 300 && compRank > fixRank * 4;
+                    else ok = compRank > fixRank;
                 }
                 if (ok) ac = bestFix;
             }
@@ -186,29 +218,85 @@ public final class Dictionary {
             if (secondFix != null && !secondFix.equals(ac)) out.add(applyCase(typed, secondFix));
             else for (String c : completions) if (out.size() < 3 && !c.equals(ac)) out.add(applyCase(typed, c));
         } else {
+            if (known) out.add(typed);                       // kata sudah benar: tampilkan dulu
             for (String c : completions) {
                 if (out.size() >= 3) break;
                 if (!c.equals(lower)) out.add(applyCase(typed, c));
             }
-            if (!known && bestFix != null && out.size() < 3 && !out.contains(applyCase(typed, bestFix))) {
-                out.add(0, applyCase(typed, bestFix));
+            if (!known && bestFix != null && !out.contains(applyCase(typed, bestFix))) {
+                if (out.isEmpty()) out.add(applyCase(typed, bestFix));
+                else if (out.size() < 3) out.add(applyCase(typed, bestFix));
+                else out.set(2, applyCase(typed, bestFix));
             }
-            if (known && out.size() < 3) out.add(0, typed);
+            if (!known && out.isEmpty()) out.add(typed);    // kata asing: tampilkan apa adanya (seperti di video)
         }
         while (out.size() > 3) out.remove(out.size() - 1);
-        return new Result(typed, out, ac == null ? null : applyCase(typed, ac), known);
+        Result res = new Result(typed, out, ac == null ? null : applyCase(typed, ac), known);
+        String em = emojiFor(ac != null ? ac.toLowerCase(locale) : lower);
+        if (em == null && !out.isEmpty()) em = emojiFor(out.get(0).replace("\"", "").toLowerCase(locale));
+        res.emoji = em;
+        return res;
     }
 
-    /** Saran saat belum mengetik: kata yang paling sering dipakai. */
+    /** Saran saat belum mengetik: tebakan kata berikutnya (dari kebiasaan pengguna) lalu kata paling umum. */
     public Result defaults(boolean capitalize) {
+        return predict(null, capitalize);
+    }
+
+    public Result predict(String prev, boolean capitalize) {
         List<String> out = new ArrayList<>(3);
+        String p = prev == null ? null : prev.toLowerCase(locale);
+        if (p != null && !p.isEmpty()) {
+            // kata yang paling sering Anda ketik setelah kata sebelumnya
+            String pre = p + " ";
+            List<java.util.Map.Entry<String, Integer>> hits = new ArrayList<>();
+            for (java.util.Map.Entry<String, Integer> e : bigrams.entrySet()) {
+                if (e.getKey().startsWith(pre)) hits.add(e);
+            }
+            hits.sort((a, b) -> b.getValue() - a.getValue());
+            for (java.util.Map.Entry<String, Integer> e : hits) {
+                if (out.size() >= 2) break;
+                out.add(e.getKey().substring(pre.length()));
+            }
+        }
         for (String w : byRank) {
             if (out.size() >= 3) break;
-            if (w.length() < 2 || w.contains("'")) continue;
-            out.add(capitalize ? w.substring(0, 1).toUpperCase(locale) + w.substring(1) : w);
+            if (w.length() < 2 || w.contains("'") || out.contains(w)) continue;
+            out.add(w);
         }
-        // tengah = paling sering
-        return new Result("", out, null, true);
+        if (capitalize) {
+            for (int i = 0; i < out.size(); i++) {
+                String w = out.get(i);
+                out.set(i, w.substring(0, 1).toUpperCase(locale) + w.substring(1));
+            }
+        }
+        Result r = new Result("", out, null, true);
+        r.emoji = p == null ? null : emojiFor(p);
+        return r;
+    }
+
+    /** Emoji pertama yang cocok dengan kata, atau null. */
+    public String emojiFor(String lowerWord) {
+        if (lowerWord == null || lowerWord.length() < 2) return null;
+        String[] e = emojiMap.get(lowerWord);
+        if (e == null && lowerWord.length() > 4 && lowerWord.endsWith("s")) e = emojiMap.get(lowerWord.substring(0, lowerWord.length() - 1));
+        return e == null || e.length == 0 ? null : e[0];
+    }
+
+    /** Catat pasangan kata (kata sebelumnya -> kata ini) untuk tebakan kata berikutnya. */
+    public void learnPair(String prev, String word) {
+        if (prev == null || word == null || prev.isEmpty() || word.isEmpty()) return;
+        String k = prev.toLowerCase(locale) + " " + word.toLowerCase(locale);
+        if (k.length() > 60) return;
+        bigrams.put(k, bigrams.getOrDefault(k, 0) + 1);
+        if (++bigramWrites % 5 != 0) return;      // simpan sesekali saja (hemat)
+        List<java.util.Map.Entry<String, Integer>> all = new ArrayList<>(bigrams.entrySet());
+        all.sort((a, b) -> b.getValue() - a.getValue());
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < all.size() && i < 3000; i++) {
+            sb.append(all.get(i).getKey()).append('\t').append(all.get(i).getValue()).append('\n');
+        }
+        prefs.edit().putString("bigram_" + lang, sb.toString()).apply();
     }
 
     /** Kata yang diawali prefix, urut dari yang paling sering. */

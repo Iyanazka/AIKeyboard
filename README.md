@@ -22,6 +22,9 @@ Keyboard Android dengan **Asisten AI di dalam keyboard**. Ketik pertanyaan atau 
 - **Saran kata & koreksi otomatis** (bisa dinyalakan/dimatikan) untuk 12 bahasa: Indonesia, English, Melayu, Español, Français, Deutsch, Português, Italiano, Nederlands, Türkçe, Filipino, Polski. Hapus sekali setelah koreksi = kembalikan kata asli.
 - **Area tombol baru**: satu tampilan cepat, sela antar tombol ikut bisa disentuh, mendukung dua jempol sekaligus.
 
+- v3.4: tampilan kaca seperti contoh video, chip saran + **saran emoji**, tebakan kata berikutnya, baris alat, tombol suara merah, gelembung huruf, **menu emoji berkategori**.
+
+Data emoji: [unicode-emoji-json](https://github.com/muan/unicode-emoji-json) (MIT) dan Unicode CLDR annotations (Unicode License).
 Daftar kata: [FrequencyWords](https://github.com/hermitdave/FrequencyWords) oleh Hermit Dave, CC BY-SA 4.0.
 
 ## Build

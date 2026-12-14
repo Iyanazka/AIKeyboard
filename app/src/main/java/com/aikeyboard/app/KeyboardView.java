@@ -2,6 +2,8 @@ package com.aikeyboard.app;
 
 import android.content.Context;
 import android.graphics.Canvas;
+import android.graphics.LinearGradient;
+import android.graphics.Shader;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
@@ -40,6 +42,9 @@ public class KeyboardView extends View {
 
         /** Apakah tombol ini punya aksi tahan. */
         boolean hasLongPress(String code, String hint);
+
+        /** Gelembung huruf di atas tombol yang ditekan (label null = sembunyikan). */
+        void onPreview(String label, RectF keyRect);
     }
 
     public static final class Key {
@@ -59,6 +64,14 @@ public class KeyboardView extends View {
     // warna
     public int cBg = 0xFF2B2B2B, cKey = 0xFF5A5A5A, cSpecial = 0xFF3D3D3D, cPressed = 0xFF7E7E7E,
             cText = 0xFFFFFFFF, cHint = 0xFFD0D0D0, cEnter = 0xFF1A8AE6, cEnterPressed = 0xFF4AA3F0;
+    /** Gaya kaca: gradasi tiap tombol dan latar. */
+    public boolean glass = true;
+    public int gBgTop = 0xFF30353B, gBgBottom = 0xFF1E2125;
+    public int gKeyTop = 0xFF7A7F85, gKeyBottom = 0xFF5A5E63;
+    public int gSpecTop = 0xFF51565C, gSpecBottom = 0xFF3D4044;
+    public int gPressTop = 0xFF989DA3, gPressBottom = 0xFF7A7E83;
+    private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private Touch lastPreview;
 
     private final List<List<Key>> rows = new ArrayList<>();
     private final List<Boolean> indented = new ArrayList<>();
@@ -100,6 +113,9 @@ public class KeyboardView extends View {
         iconP.setStrokeCap(Paint.Cap.ROUND);
         iconP.setStrokeJoin(Paint.Join.ROUND);
         setHapticFeedbackEnabled(true);
+        stroke.setStyle(Paint.Style.STROKE);
+        stroke.setStrokeWidth(Math.max(1f, dp(0.8f)));
+        stroke.setColor(0x30FFFFFF);
     }
 
     public void setListener(Listener l) {
@@ -227,6 +243,10 @@ public class KeyboardView extends View {
                 k.pressed = true;
                 performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
                 if (listener != null) listener.onKeyDown(k.code);
+                if (listener != null && previewable(k.code)) {
+                    lastPreview = t;
+                    listener.onPreview(displayLabel(k.code), k.vis);
+                }
                 if ("DEL".equals(k.code)) {
                     t.repeatRun = new Runnable() {
                         @Override
@@ -266,10 +286,25 @@ public class KeyboardView extends View {
     }
 
     private void release(Touch t, boolean fire) {
+        if (t == lastPreview) {
+            lastPreview = null;
+            if (listener != null) listener.onPreview(null, null);
+        }
         if (t.longRun != null) h.removeCallbacks(t.longRun);
         if (t.repeatRun != null) h.removeCallbacks(t.repeatRun);
         t.key.pressed = false;
         if (fire && listener != null) listener.onKeyUp(t.key.code, t.longDone);
+    }
+
+    private boolean previewable(String code) {
+        return code.length() == 1 || code.equals("Rp");
+    }
+
+    private String displayLabel(String code) {
+        if (code.length() == 1 && Character.isLetter(code.charAt(0))) {
+            return shiftState != 0 ? code.toUpperCase() : code.toLowerCase();
+        }
+        return code;
     }
 
     private void cancelAll() {
@@ -288,13 +323,20 @@ public class KeyboardView extends View {
 
     @Override
     protected void onDraw(Canvas c) {
-        c.drawColor(cBg);
+        if (glass) {
+            fill.setShader(new LinearGradient(0, 0, 0, getHeight(), gBgTop, gBgBottom, Shader.TileMode.CLAMP));
+            c.drawRect(0, 0, getWidth(), getHeight(), fill);
+            fill.setShader(null);
+        } else {
+            c.drawColor(cBg);
+        }
         for (List<Key> row : rows) for (Key k : row) drawKey(c, k);
     }
 
     private boolean isSpecial(String code) {
         switch (code) {
             case "SHIFT": case "DEL": case "SYM": case "SYM2": case "ABC": case "COMMA": case "GLOBE": case ".":
+            case ",": case "EMOJI": case "ENTER":
                 return true;
             default:
                 return false;
@@ -306,12 +348,30 @@ public class KeyboardView extends View {
         String code = k.code;
         boolean pill = code.equals("ENTER") || code.equals("SYM") || code.equals("SYM2") || code.equals("ABC");
         float rad = pill ? r.height() / 2f : radius;
-        int color;
-        if (code.equals("ENTER")) color = k.pressed ? cEnterPressed : cEnter;
-        else if (k.pressed) color = cPressed;
-        else color = isSpecial(code) ? cSpecial : cKey;
-        fill.setColor(color);
-        c.drawRoundRect(r, rad, rad, fill);
+        if (glass) {
+            int top, bottom;
+            if (k.pressed) {
+                top = gPressTop;
+                bottom = gPressBottom;
+            } else if (isSpecial(code)) {
+                top = gSpecTop;
+                bottom = gSpecBottom;
+            } else {
+                top = gKeyTop;
+                bottom = gKeyBottom;
+            }
+            fill.setShader(new LinearGradient(0, r.top, 0, r.bottom, top, bottom, Shader.TileMode.CLAMP));
+            c.drawRoundRect(r, rad, rad, fill);
+            fill.setShader(null);
+            c.drawRoundRect(r, rad, rad, stroke);
+        } else {
+            int color;
+            if (code.equals("ENTER")) color = k.pressed ? cEnterPressed : cEnter;
+            else if (k.pressed) color = cPressed;
+            else color = isSpecial(code) ? cSpecial : cKey;
+            fill.setColor(color);
+            c.drawRoundRect(r, rad, rad, fill);
+        }
 
         float cx = r.centerX(), cy = r.centerY();
         float isz = Math.min(r.width(), r.height());
@@ -331,6 +391,10 @@ public class KeyboardView extends View {
             case "GLOBE":
                 IconView.drawIcon(c, IconView.GLOBE, cx, cy, isz * 0.45f, iconP, path);
                 return;
+            case "EMOJI":
+                iconP.setStrokeWidth(Math.max(2f, isz * 0.42f / 12f));
+                IconView.drawIcon(c, IconView.EMOJI, cx, cy, isz * 0.42f, iconP, path);
+                return;
             case "COMMA": {
                 iconP.setStrokeWidth(Math.max(1.5f, isz * 0.3f / 11f));
                 IconView.drawIcon(c, IconView.EMOJI, cx, r.top + r.height() * 0.32f, isz * 0.3f, iconP, path);
@@ -341,15 +405,13 @@ public class KeyboardView extends View {
                 return;
             }
             case "SPACE": {
-                iconP.setStrokeWidth(2f);
-                IconView.drawIcon(c, IconView.SPARKLE, r.left + dp(18), r.top + dp(14), dp(16), iconP, path);
-                text.setTextSize(sp(12));
-                text.setTextAlign(Paint.Align.LEFT);
+                text.setTextSize(sp(13));
                 text.setColor(0xFFE6E6E6);
-                c.drawText(spaceLabel, r.left + dp(10), r.bottom - dp(9), text);
-                text.setTextAlign(Paint.Align.RIGHT);
-                c.drawText(spaceRight, r.right - dp(10), r.bottom - dp(9), text);
-                text.setTextAlign(Paint.Align.CENTER);
+                c.drawText(spaceLabel, cx, cy - (text.descent() + text.ascent()) / 2f, text);
+                if (!spaceRight.isEmpty()) {
+                    iconP.setStrokeWidth(2f);
+                    IconView.drawIcon(c, IconView.SPARKLE, r.right - dp(14), r.top + dp(11), dp(11), iconP, path);
+                }
                 text.setColor(cText);
                 return;
             }
@@ -365,7 +427,7 @@ public class KeyboardView extends View {
                 if (label.length() == 1 && Character.isLetter(label.charAt(0))) {
                     label = shiftState != 0 ? label.toUpperCase() : label.toLowerCase();
                 }
-                size = label.length() > 1 ? 20 : 27;
+                size = label.length() > 1 ? 19 : 24;
         }
         text.setTextSize(sp(size));
         if (code.equals(".")) text.setTypeface(Typeface.DEFAULT_BOLD);
