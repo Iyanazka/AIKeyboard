@@ -1968,6 +1968,17 @@ public class AiKeyboardService extends InputMethodService {
             return false;
         }
 
+        /**
+         * Jangan ikut menentukan tinggi keyboard: kalau tidak, lapisan ini meminta tinggi penuh
+         * dan keyboard menutupi seluruh layar. Tingginya cukup mengikuti keyboard.
+         */
+        @Override
+        protected void onMeasure(int wSpec, int hSpec) {
+            int w = MeasureSpec.getSize(wSpec);
+            int h = MeasureSpec.getMode(hSpec) == MeasureSpec.EXACTLY ? MeasureSpec.getSize(hSpec) : 0;
+            setMeasuredDimension(w, h);
+        }
+
         @Override
         protected void onDraw(android.graphics.Canvas c) {
             if (label == null) return;
